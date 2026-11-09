@@ -10,13 +10,20 @@
 //   roamies-hands act <json>                   {"app":"Brave","steps":[{"do":"focus","id":3},{"do":"type","text":"hi"}]}
 //   roamies-hands trusted [--prompt]           Accessibility permission status
 //   roamies-hands locate-control <target> <id>  where one control (from `ui`) is on screen, for pointing
+//   roamies-hands screencheck                  takes (and deletes) one test screenshot: {"seen": true|false}
+//   roamies-hands guide accessibility|screen [<Roamies.app>] [--preview]  drag-me-in panel under System Settings (until stdin closes)
 import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
+import Security
+import UniformTypeIdentifiers
+import Vision
 
 setvbuf(stdout, nil, _IOLBF, 0)
 func out(_ o: [String: Any]) -> Never {
+    giveBack()
     let d = (try? JSONSerialization.data(withJSONObject: o)) ?? Data("{}".utf8)
     print(String(data: d, encoding: .utf8) ?? "{}")
     exit(0)
@@ -58,15 +65,39 @@ func appMatches(_ app: String, _ want: String) -> Bool {
 
 /// Resolves a target to a window. "front" = the frontmost app that isn't Roamies.
 func resolve(_ target: String) -> Win? {
+    let w = resolveWin(target)
+    if BG, let w { bgPid = w.pid }
+    return w
+}
+/// An app's window to use, from its windows front to back: the frontmost one, passing over small untitled ones
+/// floating above a much bigger window (CapCut's EditPilot button). Capturing one of those gave the big window's
+/// picture with the button's bounds, so drawings landed squeezed into the button's corner.
+func mainWindow(_ wins: [Win]) -> Win? {
+    let big = wins.map { $0.w * $0.h }.max() ?? 0
+    return wins.first { !$0.title.isEmpty || $0.w * $0.h >= big * 0.05 } ?? wins.first
+}
+
+/// What a window capture really shows, when it isn't just the window: macOS adds the window's child windows
+/// (CapCut's EditPilot button hangs past its corner), so the picture covers both. nil: the window alone.
+func shotArea(_ w: Win, _ all: [Win], _ px: [Int]) -> CGRect? {
+    let own = CGRect(x: w.x, y: w.y, width: w.w, height: w.h)
+    let group = all.filter { $0.pid == w.pid && $0.id != w.id }.map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
+        .filter { $0.intersects(own) }.reduce(own) { $0.union($1) }
+    guard group != own, px.count == 2, px[1] > 0 else { return nil }
+    let ratio = Double(px[0]) / Double(px[1]), off = { (r: CGRect) in abs(r.width / r.height - ratio) }
+    return off(group) < off(own) ? group : nil
+}
+
+func resolveWin(_ target: String) -> Win? {
     let all = windows()
     if target == "front" {
-        if let f = NSWorkspace.shared.frontmostApplication, !isRoamies(f.processIdentifier), let w = all.first(where: { $0.pid == f.processIdentifier }) { return w }
+        if let f = NSWorkspace.shared.frontmostApplication, !isRoamies(f.processIdentifier), let w = mainWindow(all.filter { $0.pid == f.processIdentifier }) { return w }
         return all.first
     }
     if target.hasPrefix("window:"), let id = Int(target.dropFirst(7)) { return all.first { $0.id == id } }
     if target.hasPrefix("app:") {
         let name = String(target.dropFirst(4))
-        if let w = all.first(where: { appMatches($0.app, name) }) { return w }
+        if let w = mainWindow(all.filter { appMatches($0.app, name) }) { return w }
         // Running but no visible window (hidden or minimised): bring it forward and look again.
         if let app = NSWorkspace.shared.runningApplications.first(where: { appMatches($0.localizedName ?? "", name) }) {
             app.unhide()
@@ -99,6 +130,31 @@ func str(_ el: AXUIElement, _ name: String) -> String? {
     if let s = v as? String { return s.isEmpty ? nil : s }
     if let n = v as? NSNumber { return n.stringValue }
     return nil
+}
+/// Several attributes in one round trip to the app: each attr() call is its own message to the app, and walking a
+/// web page makes thousands of them. Missing attributes come back nil. Falls back to one call each if the app refuses.
+func attrs(_ el: AXUIElement, _ names: [String]) -> [AnyObject?] {
+    var v: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &v) == .success,
+          let arr = v as [AnyObject]?, arr.count == names.count else { return names.map { attr(el, $0) } }
+    return arr.map { x in
+        if x is NSNull { return nil }
+        if CFGetTypeID(x) == AXValueGetTypeID(), AXValueGetType(x as! AXValue) == .axError { return nil }
+        return x
+    }
+}
+/// str() for a value already fetched.
+func strOf(_ v: AnyObject?) -> String? {
+    if let s = v as? String { return s.isEmpty ? nil : s }
+    if let n = v as? NSNumber { return n.stringValue }
+    return nil
+}
+/// frame() from already-fetched position and size.
+func frameOf(_ p: AnyObject?, _ s: AnyObject?) -> CGRect? {
+    guard let p, let s, CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+    var pt = CGPoint.zero, sz = CGSize.zero
+    guard AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
+    return CGRect(origin: pt, size: sz)
 }
 func frame(_ el: AXUIElement) -> CGRect? {
     guard let p = attr(el, kAXPositionAttribute), let s = attr(el, kAXSizeAttribute) else { return nil }
@@ -136,6 +192,7 @@ func frontPid() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIden
 
 /// Brings the window's app forward and waits until macOS reports it frontmost (up to ~1.2 s).
 func bringToFront(_ w: Win, _ app: AXUIElement) -> Bool {
+    if BG, !fgActive { return true }
     if frontPid() == w.pid { return true }
     let run = NSRunningApplication(processIdentifier: w.pid)
     for attempt in 0..<3 {
@@ -191,25 +248,30 @@ func walk(_ app: AXUIElement, _ w: Win? = nil, limit: Int = 260) -> [(AXUIElemen
     var visited = 0
     while let (el, depth) = stack.popLast(), found.count < limit, visited < 8000 {
         visited += 1
-        let role = str(el, kAXRoleAttribute) ?? ""
-        if INTERACTIVE.contains(role), let f = frame(el), f.width > 1, f.height > 1 {
-            if (attr(el, kAXEnabledAttribute) as? Bool) != false {
-                var label = str(el, kAXTitleAttribute) ?? str(el, kAXDescriptionAttribute) ?? str(el, "AXPlaceholderValue") ?? str(el, kAXHelpAttribute) ?? ""
-                if label.isEmpty, let t = attr(el, kAXTitleUIElementAttribute) { label = str(t as! AXUIElement, kAXValueAttribute) ?? "" }
+        let rc = attrs(el, [kAXRoleAttribute, kAXChildrenAttribute])
+        let role = strOf(rc[0]) ?? ""
+        // Everything a control's line needs, in one round trip.
+        let c = INTERACTIVE.contains(role) ? attrs(el, [kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                                                        "AXPlaceholderValue", kAXHelpAttribute, kAXTitleUIElementAttribute, kAXValueAttribute, kAXFocusedAttribute]) : []
+        if !c.isEmpty, let f = frameOf(c[0], c[1]), f.width > 1, f.height > 1 {
+            if (c[2] as? Bool) != false {
+                let title = strOf(c[3]), placeholder = strOf(c[5])
+                var label = title ?? strOf(c[4]) ?? placeholder ?? strOf(c[6]) ?? ""
+                if label.isEmpty, let t = c[7], CFGetTypeID(t) == AXUIElementGetTypeID() { label = str(t as! AXUIElement, kAXValueAttribute) ?? "" }
                 if label.isEmpty, FIELD_ROLES.contains(role) { label = nearbyLabel(el) ?? "" }
                 // A placeholder alone hides the real label ("e.g. Jane Doe" is the Full Name field): add the label too.
-                if FIELD_ROLES.contains(role), str(el, kAXTitleAttribute) == nil, let ph = str(el, "AXPlaceholderValue"), label == ph, let near = nearbyLabel(el), near != ph { label = "\(near) (\(ph))" }
+                if FIELD_ROLES.contains(role), title == nil, let ph = placeholder, label == ph, let near = nearbyLabel(el), near != ph { label = "\(near) (\(ph))" }
                 var item: [String: Any] = ["role": ROLE_NAME[role] ?? role, "label": String(label.prefix(80)),
                                            "bounds": [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]]
-                if role != "AXSecureTextField", let v = str(el, kAXValueAttribute), !v.isEmpty { item["value"] = String(v.prefix(80)) }
-                if (attr(el, kAXFocusedAttribute) as? Bool) == true { item["focused"] = true }
+                if role != "AXSecureTextField", let v = strOf(c[8]), !v.isEmpty { item["value"] = String(v.prefix(80)) }
+                if (c[9] as? Bool) == true { item["focused"] = true }
                 // Mostly on screen counts as visible; a sliver at the edge doesn't.
                 let seen = view.intersection(f)
                 if !seen.isNull, seen.width * seen.height >= f.width * f.height * 0.5 { found.append((el, item)) }
                 else if hidden.count < 40 { item["offscreen"] = true; hidden.append((el, item)) }
             }
         }
-        if depth < 40, let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] {
+        if depth < 40, let kids = rc[1] as? [AXUIElement] {
             for k in kids.reversed() { stack.append((k, depth + 1)) }
         }
     }
@@ -222,6 +284,15 @@ func walk(_ app: AXUIElement, _ w: Win? = nil, limit: Int = 260) -> [(AXUIElemen
 /// exact matches, then whole words, then contains; on screen in this window; smallest first (the text, not its container).
 func findText(_ app: AXUIElement, _ w: Win, _ query: String) -> [[String: Any]] { findTextEls(app, w, query).map { $0.1 } }
 
+/// How text (lowercased, trimmed) holds the query: 0 the whole text, 1 a whole word or phrase in it, 2 only inside other
+/// words. Joined by . : _ / @ or \ isn't a word of its own: "speed" in a clip called "MTLSVideoP:speed.mp4" is part of a
+/// name. (\b fails when the text starts or ends with a symbol, like "$1,250".)
+func matchScore(_ low: String, _ q: String) -> Int {
+    if low == q { return 0 }
+    let pat = "(?<![\\p{L}\\p{N}_./:@\\\\])\(NSRegularExpression.escapedPattern(for: q))(?![\\p{L}\\p{N}_])(?![./:@\\\\][\\p{L}\\p{N}])"
+    return low.range(of: pat, options: .regularExpression) != nil ? 1 : 2
+}
+
 func findTextEls(_ app: AXUIElement, _ w: Win, _ query: String, hidden: Bool = false, limit: Int = 8) -> [(AXUIElement, [String: Any])] {
     guard let root = axWindow(app, w) else { return [] }
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -232,15 +303,17 @@ func findTextEls(_ app: AXUIElement, _ w: Win, _ query: String, hidden: Bool = f
     var visited = 0
     while let (el, depth) = stack.popLast(), visited < 12000 {
         visited += 1
-        let texts = [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, "AXPlaceholderValue"].compactMap { str(el, $0) }
-        if let t = texts.first(where: { $0.lowercased().contains(q) }), let f = frame(el), f.width > 1, f.height > 1, hidden || win.intersects(f) {
+        let a = attrs(el, [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, "AXPlaceholderValue", kAXChildrenAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXRoleAttribute])
+        let texts = a[0..<4].compactMap { strOf($0) }
+        if let t = texts.first(where: { $0.lowercased().contains(q) }), let f = frameOf(a[5], a[6]), f.width > 1, f.height > 1, hidden || win.intersects(f) {
             let low = t.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let score = low == q ? 0 : low.range(of: "\\b\(NSRegularExpression.escapedPattern(for: q))\\b", options: .regularExpression) != nil ? 1 : 2
-            let role = str(el, kAXRoleAttribute) ?? ""
+            // A whole word: no letter or digit right before or after. (\\b fails when the text starts or ends with a symbol, like "$1,250".)
+            let score = matchScore(low, q)
+            let role = strOf(a[7]) ?? ""
             hits.append((score, inWebPage(el), f.width * f.height, el, ["text": String(t.prefix(80)), "match": ["exact", "word", "partial"][score], "role": ROLE_NAME[role] ?? role.replacingOccurrences(of: "AX", with: "").lowercased(),
                                                      "bounds": [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]]))
         }
-        if depth < 60, let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] {
+        if depth < 60, let kids = a[4] as? [AXUIElement] {
             for k in kids.reversed() { stack.append((k, depth + 1)) }
         }
     }
@@ -251,6 +324,17 @@ func findTextEls(_ app: AXUIElement, _ w: Win, _ query: String, hidden: Bool = f
 /// Activates what a piece of text belongs to: focuses a text field, else presses the element or the nearest
 /// ancestor that can be pressed (a link around its text, a button around its label). Returns false if nothing could.
 func pressText(_ e: AXUIElement) -> Bool {
+    // Words inside a button or link (a web "Sign in" button holds a text "Sign in"): press the button itself. Safari
+    // reports pressing the inner text as done but never submits the form, so the login silently didn't happen.
+    if ["AXStaticText", "AXImage", "AXHeading", "AXGroup"].contains(str(e, kAXRoleAttribute) ?? "") {
+        var up = attr(e, kAXParentAttribute).map { $0 as! AXUIElement }
+        for _ in 0..<3 {
+            guard let c = up else { break }
+            if ["AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXTab", "AXCheckBox", "AXRadioButton"].contains(str(c, kAXRoleAttribute) ?? ""),
+               AXUIElementPerformAction(c, kAXPressAction as CFString) == .success { return true }
+            up = attr(c, kAXParentAttribute).map { $0 as! AXUIElement }
+        }
+    }
     var cur: AXUIElement? = e
     for _ in 0..<6 {
         guard let c = cur else { break }
@@ -339,6 +423,13 @@ func isEditable(_ e: AXUIElement?) -> Bool {
     return AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
 }
 
+/// Whether a type step may go ahead. Typing outside a text field fires page shortcuts, so normally the focused
+/// thing must be editable. Some apps (CapCut) don't show their fields to accessibility at all and report only the
+/// window as focused: there, right after a click at a spot, the typing goes into what was clicked.
+func mayType(editable: Bool, focusRole: String?, clickedSpot: Bool) -> Bool {
+    editable || (clickedSpot && (focusRole == nil || ["AXWindow", "AXApplication"].contains(focusRole!)))
+}
+
 /// Puts the cursor in a field, replaces its text and reads back what it shows. Never types unless the field
 /// really has focus, so text can't land in some other field or set off page shortcuts.
 func typeInto(_ app: AXUIElement, _ e: AXUIElement, _ text: String) -> (ok: Bool, shows: String) {
@@ -385,7 +476,7 @@ func typeInto(_ app: AXUIElement, _ e: AXUIElement, _ text: String) -> (ok: Bool
                 guard let k = digitKey[ch] else { continue }
                 let d = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: true)!, u = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false)!
                 d.flags = []; u.flags = []
-                d.post(tap: .cghidEventTap); u.post(tap: .cghidEventTap)
+                send(d); send(u)
                 Thread.sleep(forTimeInterval: 0.03)
             }
         }
@@ -413,17 +504,18 @@ func findOption(_ app: AXUIElement, _ w: Win, _ option: String, excluding: AXUIE
     var stack: [(AXUIElement, Int)] = roots.reversed().map { ($0, 0) }
     while let (el, depth) = stack.popLast(), visited < 20000, exact == nil {
         visited += 1
-        let role = axRole(el)
+        let a = attrs(el, [kAXRoleAttribute, kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXChildrenAttribute])
+        let role = strOf(a[0]) ?? ""
         if role == "AXMenuBar" { continue }
         // The dropdown's own text (a search box shows what was typed) isn't an option.
         if let x = excluding, CFEqual(el, x) { continue }
         if ["AXMenuItem", "AXStaticText", "AXCell", "AXRow", "AXButton", "AXRadioButton", "AXLink", "AXGroup", "AXListItem", "AXOption"].contains(role) {
-            for t in [str(el, kAXTitleAttribute), str(el, kAXValueAttribute), str(el, kAXDescriptionAttribute)].compactMap({ $0 }).map(fold) where !t.isEmpty {
+            for t in [strOf(a[1]), strOf(a[2]), strOf(a[3])].compactMap({ $0 }).map(fold) where !t.isEmpty {
                 if t == q { exact = el; break }
                 if prefix == nil, t.hasPrefix(q), t.count <= q.count + 25 { prefix = el }
             }
         }
-        if depth < 60, let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { for k in kids.reversed() { stack.append((k, depth + 1)) } }
+        if depth < 60, let kids = a[4] as? [AXUIElement] { for k in kids.reversed() { stack.append((k, depth + 1)) } }
     }
     return exact ?? prefix
 }
@@ -457,11 +549,12 @@ func openList(_ app: AXUIElement, _ w: Win, near: CGRect) -> AXUIElement? {
     var best: (CGFloat, AXUIElement)?, stack: [(AXUIElement, Int)] = [(root, 0)], visited = 0
     while let (el, depth) = stack.popLast(), visited < 8000 {
         visited += 1
-        if ["AXList", "AXMenu", "AXTable", "AXOutline", "AXListBox"].contains(axRole(el)), let f = frame(el), f.intersects(win), f.height > 20 {
+        let a = attrs(el, [kAXRoleAttribute, kAXChildrenAttribute])
+        if ["AXList", "AXMenu", "AXTable", "AXOutline", "AXListBox"].contains(strOf(a[0]) ?? ""), let f = frame(el), f.intersects(win), f.height > 20 {
             let d = abs(f.minY - near.maxY) + abs(f.minX - near.minX) * 0.5
             if best == nil || d < best!.0 { best = (d, el) }
         }
-        if depth < 60, let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { for k in kids.reversed() { stack.append((k, depth + 1)) } }
+        if depth < 60, let kids = a[1] as? [AXUIElement] { for k in kids.reversed() { stack.append((k, depth + 1)) } }
     }
     return best?.1
 }
@@ -474,16 +567,20 @@ func optionIn(_ list: AXUIElement, _ q: String) -> AXUIElement? {
     var stack: [(AXUIElement, Int)] = [(list, 0)], prefix: AXUIElement?, visited = 0
     while let (el, d) = stack.popLast(), visited < 3000 {
         visited += 1
-        let t = optionText(el)
+        let a = attrs(el, [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute, kAXChildrenAttribute])
+        let t = [strOf(a[0]), strOf(a[1]), strOf(a[2])].compactMap { $0 }.map(fold)
         if t.contains(q) { return el }
         if prefix == nil, t.contains(where: { $0.hasPrefix(q) && $0.count <= q.count + 25 }) { prefix = el }
-        if d < 8, let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { for k in kids.reversed() { stack.append((k, d + 1)) } }
+        if d < 8, let kids = a[3] as? [AXUIElement] { for k in kids.reversed() { stack.append((k, d + 1)) } }
     }
     return prefix
 }
 /// Scrolls an open list a screenful at a time, down to its end and then back up, until the option shows up.
 /// Works for long lists and virtualized ones, where rows out of view don't exist until scrolled to.
 func scrollListFor(_ app: AXUIElement, _ w: Win, _ list: AXUIElement, _ option: String) -> AXUIElement? {
+    // In the background: an option already in view needs no scrolling; finding one further down needs the wheel,
+    // which only the real cursor can turn.
+    if inBackground { if let o = optionIn(list, fold(option)) { return o }; return withRealCursor { scrollListFor(app, w, list, option) } ?? nil }
     let q = fold(option), win = CGRect(x: w.x, y: w.y, width: w.w, height: w.h)
     let deadline = Date().addingTimeInterval(20)
     for dir: Int32 in [-1, 1] {
@@ -498,8 +595,8 @@ func scrollListFor(_ app: AXUIElement, _ w: Win, _ list: AXUIElement, _ option: 
             last = sig
             // Most of a screenful, so a virtualized list never skips rows between looks.
             let px = Int32(max(40, box.height * 0.7))
-            CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: box.midX, y: box.midY), mouseButton: .left)?.post(tap: .cghidEventTap)
-            if let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: dir * px, wheel2: 0, wheel3: 0) { e.flags = []; e.post(tap: .cghidEventTap) }
+            moveTo(CGPoint(x: box.midX, y: box.midY))
+            if let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: dir * px, wheel2: 0, wheel3: 0) { e.flags = []; sendScroll(e) }
             Thread.sleep(forTimeInterval: 0.07)
         }
     }
@@ -518,10 +615,14 @@ func activate(_ e: AXUIElement) {
 }
 
 func scrollAt(_ p: CGPoint, dy: Int32, dx: Int32) {
-    CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+    moveTo(p)
     Thread.sleep(forTimeInterval: 0.03)
-    if let e = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) { e.flags = []; e.post(tap: .cghidEventTap) }
+    if let e = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) { e.flags = []; sendScroll(e) }
 }
+
+/// What click_text may click: the words as a whole label or a whole word in one, never inside other words
+/// ("Follow" must not click "Following", "Speed" not a clip called "MTLSVideoP:speed.mp4").
+func clickMatch(_ m: [String: Any]) -> Bool { (m["match"] as? String) != "partial" }
 
 /// A whole label or heading, not the same words buried in a paragraph.
 func wholeMatch(_ m: [String: Any], _ q: String) -> Bool {
@@ -546,20 +647,40 @@ func scrollToText(_ app: AXUIElement, _ w: Win, _ q: String) -> Bool {
 /// a screenshot. Visible text only, capped so a long page can't flood the reply.
 /// Text on the page that's scrolled out of view, top to bottom. When it's long, the start and the end are
 /// kept (headings up top, contact details and footers at the bottom), with a note for what's in between.
-func offscreenText(_ app: AXUIElement, _ w: Win, cap: Int) -> [String] {
-    guard let root = axWindow(app, w) else { return [] }
+/// Every text and heading in the window, in one pass (role, text, place and children in one round trip each):
+/// on-screen texts as (y, x, text) for pageText, and scrolled-out-of-view ones for offscreenText.
+struct TextScan { var on: [(CGFloat, CGFloat, String)] = []; var off: [(CGFloat, String)] = [] }
+func scanText(_ app: AXUIElement, _ w: Win, wantOn: Bool = true, wantOff: Bool = true) -> TextScan {
+    var scan = TextScan()
+    guard let root = axWindow(app, w) else { return scan }
     let win = CGRect(x: w.x, y: w.y, width: w.w, height: w.h)
-    var found: [(CGFloat, String)] = [], seen = Set<String>(), visited = 0
+    var seenOn = Set<String>(), seenOff = Set<String>(), visited = 0
     var stack: [(AXUIElement, Int)] = [(root, 0)]
-    while let (el, depth) = stack.popLast(), visited < 12000 {
+    // The in-view pass stopped at 8000 elements and the out-of-view one at 12000; keep both limits.
+    let maxVisit = wantOff ? 12000 : 8000
+    while let (el, depth) = stack.popLast(), visited < maxVisit {
         visited += 1
-        let role = str(el, kAXRoleAttribute) ?? ""
-        if role == "AXStaticText" || role == "AXHeading", let t = str(el, kAXValueAttribute) ?? str(el, kAXTitleAttribute), let f = frame(el), f.height > 1, !win.intersects(f) {
-            let line = t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
-            if line.count >= 2, seen.insert(line).inserted { found.append((f.minY, String(line.prefix(160)))) }
+        let a = attrs(el, [kAXRoleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute])
+        let role = strOf(a[0]) ?? ""
+        if role == "AXStaticText" || role == "AXHeading", let f = frameOf(a[4], a[5]) {
+            let norm = { (t: String) in t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces) }
+            if win.intersects(f) {
+                if wantOn, visited <= 8000, let t = strOf(a[1]) ?? strOf(a[2]) ?? strOf(a[3]) {
+                    let line = norm(t)
+                    if line.count >= 2, seenOn.insert(line).inserted { scan.on.append((f.minY, f.minX, String(line.prefix(160)))) }
+                }
+            } else if wantOff, f.height > 1, let t = strOf(a[1]) ?? strOf(a[2]) {
+                let line = norm(t)
+                if line.count >= 2, seenOff.insert(line).inserted { scan.off.append((f.minY, String(line.prefix(160)))) }
+            }
         }
-        if depth < 60, let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { for k in kids.reversed() { stack.append((k, depth + 1)) } }
+        if depth < 60, let kids = a[6] as? [AXUIElement] { for k in kids.reversed() { stack.append((k, depth + 1)) } }
     }
+    return scan
+}
+
+func offscreenText(_ app: AXUIElement, _ w: Win, cap: Int, scan: TextScan? = nil) -> [String] {
+    let found = (scan ?? scanText(app, w, wantOn: false)).off
     let lines = found.sorted { $0.0 < $1.0 }.map { $0.1 }
     if lines.reduce(0, { $0 + $1.count + 1 }) <= cap { return lines }
     var head: [String] = [], tail: [String] = [], h = 0, t = 0
@@ -568,21 +689,8 @@ func offscreenText(_ app: AXUIElement, _ w: Win, cap: Int) -> [String] {
     return head + ["…(\(lines.count - head.count - tail.count) more lines in between; point_at or click_text with their words scrolls there)"] + tail
 }
 
-func pageText(_ app: AXUIElement, _ w: Win, cap: Int = 1800) -> [String] {
-    guard let root = axWindow(app, w) else { return [] }
-    let win = CGRect(x: w.x, y: w.y, width: w.w, height: w.h)
-    var found: [(CGFloat, CGFloat, String)] = [], seen = Set<String>(), visited = 0
-    var stack: [(AXUIElement, Int)] = [(root, 0)]
-    while let (el, depth) = stack.popLast(), visited < 8000 {
-        visited += 1
-        let role = str(el, kAXRoleAttribute) ?? ""
-        if role == "AXStaticText" || role == "AXHeading", let t = str(el, kAXValueAttribute) ?? str(el, kAXTitleAttribute) ?? str(el, kAXDescriptionAttribute),
-           let f = frame(el), win.intersects(f) {
-            let line = t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
-            if line.count >= 2, seen.insert(line).inserted { found.append((f.minY, f.minX, String(line.prefix(160)))) }
-        }
-        if depth < 60, let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { for k in kids.reversed() { stack.append((k, depth + 1)) } }
-    }
+func pageText(_ app: AXUIElement, _ w: Win, cap: Int = 1800, scan: TextScan? = nil) -> [String] {
+    let found = (scan ?? scanText(app, w, wantOff: false)).on
     var out: [String] = [], total = 0
     let sorted = found.sorted(by: { abs($0.0 - $1.0) > 4 ? $0.0 < $1.0 : $0.1 < $1.1 })
     for (k, (_, _, t)) in sorted.enumerated() {
@@ -593,6 +701,179 @@ func pageText(_ app: AXUIElement, _ w: Win, cap: Int = 1800) -> [String] {
 }
 
 /// After a click or key press the page may be loading: re-read until the controls stop changing (max ~1.2 s).
+// ---------- precise places: a guess fitted to the pixels, and text found by reading the screen ----------
+
+/// Grows `m` by `r` pixels (square), so nearby ink counts as one piece: a word's letters, an icon's strokes.
+func dilate(_ m: [Bool], _ w: Int, _ h: Int, _ r: Int) -> [Bool] {
+    guard r > 0 else { return m }
+    var a = [Bool](repeating: false, count: w * h)
+    for y in 0 ..< h {
+        var d = r + 1
+        for x in 0 ..< w { d = m[y * w + x] ? 0 : d + 1; if d <= r { a[y * w + x] = true } }
+        d = r + 1
+        for x in stride(from: w - 1, through: 0, by: -1) { d = m[y * w + x] ? 0 : d + 1; if d <= r { a[y * w + x] = true } }
+    }
+    var b = [Bool](repeating: false, count: w * h)
+    for x in 0 ..< w {
+        var d = r + 1
+        for y in 0 ..< h { d = a[y * w + x] ? 0 : d + 1; if d <= r { b[y * w + x] = true } }
+        d = r + 1
+        for y in stride(from: h - 1, through: 0, by: -1) { d = a[y * w + x] ? 0 : d + 1; if d <= r { b[y * w + x] = true } }
+    }
+    return b
+}
+
+/// The tight box of what's drawn in `px` (RGBA, w×h, top row first) that the guessed box `g` (pixels) was meant for.
+/// The background is read off the edges; whatever differs from it is ink; ink within `join` px counts as one piece;
+/// the pieces centred in the guess make the box. Else the nearest piece of about the right size, else nil (nothing
+/// stands out there, or the guess sits inside something big like a photo).
+func fitBox(_ px: [UInt8], _ w: Int, _ h: Int, _ g: CGRect, join: Int) -> CGRect? {
+    guard w >= 3, h >= 3, px.count >= w * h * 4, g.width > 0, g.height > 0 else { return nil }
+    var rs: [UInt8] = [], gs: [UInt8] = [], bs: [UInt8] = []
+    func edge(_ x: Int, _ y: Int) { let i = (y * w + x) * 4; rs.append(px[i]); gs.append(px[i + 1]); bs.append(px[i + 2]) }
+    for x in 0 ..< w { edge(x, 0); edge(x, h - 1) }
+    for y in 1 ..< h - 1 { edge(0, y); edge(w - 1, y) }
+    func median(_ a: [UInt8]) -> Int { Int(a.sorted()[a.count / 2]) }
+    let bg = (median(rs), median(gs), median(bs))
+    var ink = [Bool](repeating: false, count: w * h), count = 0
+    for i in 0 ..< w * h {
+        let d = max(abs(Int(px[i * 4]) - bg.0), abs(Int(px[i * 4 + 1]) - bg.1), abs(Int(px[i * 4 + 2]) - bg.2))
+        if d > 38 { ink[i] = true; count += 1 }
+    }
+    if count == 0 || Double(count) > 0.6 * Double(w * h) { return nil }
+    let joined = dilate(ink, w, h, join)
+    var label = [Int32](repeating: -1, count: w * h)
+    var pieces: [CGRect] = [], sizes: [Int] = [], stack: [Int] = []
+    for start in 0 ..< w * h where joined[start] && label[start] < 0 {
+        let id = Int32(pieces.count)
+        var x0 = Int.max, y0 = Int.max, x1 = -1, y1 = -1, n = 0
+        label[start] = id; stack.append(start)
+        while let i = stack.popLast() {
+            let x = i % w, y = i / w
+            if ink[i] { x0 = min(x0, x); y0 = min(y0, y); x1 = max(x1, x); y1 = max(y1, y); n += 1 }
+            for j in [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1] where j >= 0 && joined[j] && label[j] < 0 {
+                label[j] = id; stack.append(j)
+            }
+        }
+        pieces.append(n > 0 ? CGRect(x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1) : .null); sizes.append(n)
+    }
+    let area = Double(g.width * g.height), roomy = g.insetBy(dx: -g.width * 0.15, dy: -g.height * 0.15)
+    var pick: CGRect?
+    // Specks (anti-aliasing) and panels far bigger than the guess don't count.
+    for (r, n) in zip(pieces, sizes) where n >= 3 && Double(r.width * r.height) <= 6 * area && roomy.contains(CGPoint(x: r.midX, y: r.midY)) {
+        pick = pick.map { $0.union(r) } ?? r
+    }
+    if pick == nil {
+        var best = CGFloat.greatestFiniteMagnitude
+        for (r, n) in zip(pieces, sizes) where n >= 3 {
+            let ratio = Double(r.width * r.height) / area, d = hypot(r.midX - g.midX, r.midY - g.midY)
+            if ratio > 0.08, ratio < 6, d <= max(g.width, g.height) * 0.75, d < best { best = d; pick = r }
+        }
+    }
+    guard let p = pick else { return nil }
+    let ratio = Double(p.width * p.height) / area
+    return ratio > 0.04 && ratio < 6 ? p : nil
+}
+
+/// `r` cut to the display it's on (a capture can't reach past it).
+func onDisplay(_ r: CGRect) -> CGRect {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
+    CGGetActiveDisplayList(16, &ids, &n)
+    let c = CGPoint(x: r.midX, y: r.midY)
+    let d = ids.prefix(Int(n)).map { CGDisplayBounds($0) }.first { $0.contains(c) } ?? CGDisplayBounds(CGMainDisplayID())
+    return r.intersection(d)
+}
+
+/// A guessed box (global points) fitted to what's drawn around it in `img`, a capture of `area` (global points).
+/// Letter-sized guesses join nothing, so neighbouring letters stay apart; bigger ones join ink up to 3 points apart.
+func fitRect(in img: CGImage, area: CGRect, guess g: CGRect) -> CGRect? {
+    let scale = CGFloat(img.width) / max(1, area.width)
+    let pad = max(12, 0.6 * max(g.width, g.height))
+    let want = g.insetBy(dx: -pad, dy: -pad).intersection(area)
+    guard !want.isEmpty else { return nil }
+    let cut = CGRect(x: ((want.minX - area.minX) * scale).rounded(.down), y: ((want.minY - area.minY) * scale).rounded(.down),
+                     width: (want.width * scale).rounded(.up), height: (want.height * scale).rounded(.up))
+        .intersection(CGRect(x: 0, y: 0, width: img.width, height: img.height))
+    guard let crop = img.cropping(to: cut) else { return nil }
+    let w = crop.width, h = crop.height
+    var buf = [UInt8](repeating: 0, count: w * h * 4)
+    let drawn: Bool = buf.withUnsafeMutableBytes { raw in
+        guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    guard drawn else { return nil }
+    let ox = area.minX + cut.minX / scale, oy = area.minY + cut.minY / scale
+    let gp = CGRect(x: (g.minX - ox) * scale, y: (g.minY - oy) * scale, width: g.width * scale, height: g.height * scale)
+    let side = min(g.width, g.height)
+    let join = side < 16 ? 0 : Int((min(3, side * 0.1) * scale).rounded())
+    guard let r = fitBox(buf, w, h, gp, join: join) else { return nil }
+    return CGRect(x: ox + r.minX / scale, y: oy + r.minY / scale, width: r.width / scale, height: r.height / scale)
+}
+
+/// A window's own pixels (what a screenshot of it shows, even under other windows), and the area they cover in global
+/// points; or the main display when `win` is nil.
+func pixelsOf(_ win: Win?) -> (CGImage, CGRect)? {
+    guard let w = win else {
+        let d = CGDisplayBounds(CGMainDisplayID())
+        return Shot.image(d).map { ($0, d) }
+    }
+    let file = NSTemporaryDirectory() + "roamies-look-\(getpid()).png"
+    defer { try? FileManager.default.removeItem(atPath: file) }
+    guard run("/usr/sbin/screencapture", ["-x", "-o", "-t", "png", "-l", String(w.id), file]) == 0,
+          let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: file) as CFURL, nil),
+          // Decoded now: the image would otherwise be read from the file lazily, after it's deleted.
+          let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+    return (img, CGRect(x: w.x, y: w.y, width: w.w, height: w.h))
+}
+
+/// Text read off a window (or the main display), with the exact box of each match: words anywhere, inside
+/// paragraphs, images and canvases too, and single characters (case-sensitive). Top to bottom.
+func ocrFind(_ win: Win?, _ needle: String, all: Bool) -> [[String: Any]] {
+    guard let (img, area) = pixelsOf(win), !area.isEmpty else { return [] }
+    // .fast: about 0.05 s for a whole Retina window, with a box per character. (.accurate took ~30 s there and only
+    // gives word-sized boxes for part of a word.)
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .fast
+    req.usesLanguageCorrection = false
+    try? VNImageRequestHandler(cgImage: img).perform([req])
+    let q = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !q.isEmpty else { return [] }
+    let single = q.count == 1
+    var found: [(CGRect, String)] = []
+    for obs in req.results ?? [] {
+        guard let cand = obs.topCandidates(1).first else { continue }
+        let s = cand.string
+        var from = s.startIndex
+        while from < s.endIndex, let r = s.range(of: q, options: single ? [] : [.caseInsensitive], range: from ..< s.endIndex) {
+            from = r.upperBound
+            // Words match whole words only ("harbor" isn't in "harbors"); a character can sit anywhere.
+            if !single {
+                let before: Character = r.lowerBound > s.startIndex ? s[s.index(before: r.lowerBound)] : " "
+                let after: Character = r.upperBound < s.endIndex ? s[r.upperBound] : " "
+                if before.isLetter || before.isNumber || after.isLetter || after.isNumber { continue }
+            }
+            guard let box = (try? cand.boundingBox(for: r))?.boundingBox else { continue }
+            var rect = CGRect(x: area.minX + box.minX * area.width, y: area.minY + (1 - box.maxY) * area.height,
+                              width: box.width * area.width, height: box.height * area.height)
+            // Vision's box for one character is loose: fit it to the glyph's own pixels.
+            if single, let tight = fitRect(in: img, area: area, guess: rect) { rect = tight }
+            found.append((rect, s))
+        }
+    }
+    found.sort { abs($0.0.minY - $1.0.minY) > 4 ? $0.0.minY < $1.0.minY : $0.0.minX < $1.0.minX }
+    return (all ? found : Array(found.prefix(1))).map { r, s in
+        ["text": s, "role": "text", "bounds": [r.minX, r.minY, r.width, r.height].map { ($0 * 10).rounded() / 10 }]
+    }
+}
+
+/// The waits (by index) that come right after a click or key, so they can end once the page has reacted.
+func reactWaits(_ dos: [String]) -> Set<Int> {
+    let reacts: Set<String> = ["click", "click_text", "press_button", "key", "click_at", "choose"]
+    return Set(dos.indices.filter { $0 >= 1 && dos[$0] == "wait" && reacts.contains(dos[$0 - 1]) })
+}
+
 func settle(_ app: AXUIElement, _ w: Win) -> [(AXUIElement, [String: Any])] {
     var prev: [String] = [], cur = walk(app, w)
     for _ in 0..<4 {
@@ -617,6 +898,177 @@ func axApp(_ w: Win) -> AXUIElement {
 // A private source: events don't pick up modifier keys still held (or just "pressed" by a cmd+a step),
 // which turned typed digits into Cmd+1… and switched browser tabs.
 let src = CGEventSource(stateID: .privateState)
+
+// Background mode (the default; ROAMIES_BG=0 turns it off). Roamies acts in an app without the user's cursor or
+// keyboard focus, so they can keep working: keys and typing go straight to that app, shortcuts like Cmd+S press the
+// app's own menu item, clicks are accessibility presses on what's at the spot, scrolls are sent to the app.
+// A step that only works with the real cursor (date pickers, a field that didn't take the typing, a spot with nothing
+// pressable) borrows it: the app comes forward, the step runs, then the cursor goes back where it was and the user's
+// app comes back to the front.
+let BG = ProcessInfo.processInfo.environment["ROAMIES_BG"] != "0"
+var bgPid: pid_t? = nil
+var bgPoint = CGPoint.zero
+var fgActive = false
+var bgWin: Win? = nil
+var bgApp: AXUIElement? = nil
+var usedRealCursor = false
+var inBackground: Bool { BG && !fgActive && bgPid != nil }
+func send(_ e: CGEvent) { if inBackground { e.postToPid(bgPid!) } else { e.post(tap: .cghidEventTap) } }
+func moveTo(_ p: CGPoint) {
+    if inBackground { bgPoint = p; return }
+    CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+}
+func sendScroll(_ e: CGEvent) { if inBackground { e.location = bgPoint; e.postToPid(bgPid!) } else { e.post(tap: .cghidEventTap) } }
+/// A click without the cursor: focuses the text field at that spot, or presses the nearest pressable thing there.
+/// False when nothing there can be focused or pressed (then the real cursor is needed).
+func bgClick(_ pid: pid_t, _ p: CGPoint) -> Bool {
+    // Chromium answers hit tests late: the first answer can be the last one asked about, or a group the size of the whole
+    // page (pressing that clicks the middle of the page). Ask again until it names something small that sits right here.
+    let maxArea = (bgWin.map { $0.w * $0.h } ?? 1_000_000) * 0.25
+    let small = { (e: AXUIElement) -> Bool in frame(e).map { $0.insetBy(dx: -1, dy: -1).contains(p) && $0.width * $0.height <= maxArea } ?? false }
+    var hit: AXUIElement?
+    for _ in 0..<4 {
+        var el: AXUIElement?
+        if AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(p.x), Float(p.y), &el) == .success, let e = el, small(e) { hit = e; break }
+        Thread.sleep(forTimeInterval: 0.08)
+    }
+    guard var cur = hit else { return false }
+    for _ in 0..<6 {
+        let role = str(cur, kAXRoleAttribute) ?? ""
+        if ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField"].contains(role) {
+            return AXUIElementSetAttributeValue(cur, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+        }
+        if ["AXWebArea", "AXWindow", "AXScrollArea", "AXApplication"].contains(role) { return false }
+        var names: CFArray?
+        if small(cur), AXUIElementCopyActionNames(cur, &names) == .success, let n = names as? [String], n.contains(kAXPressAction as String),
+           AXUIElementPerformAction(cur, kAXPressAction as CFString) == .success { return true }
+        guard let up = attr(cur, kAXParentAttribute) else { return false }
+        cur = up as! AXUIElement
+    }
+    return false
+}
+/// Live progress for the overlay while acting: one JSON line per event on stderr, prefixed with "@" (stdout keeps
+/// the single result line). The sidecar turns these into the Sidekick's cursor, window peek and heads-up.
+func progress(_ d: [String: Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: d), let line = String(data: data, encoding: .utf8) else { return }
+    FileHandle.standardError.write(("@" + line + "\n").data(using: .utf8)!)
+}
+/// Before taking the real cursor: tell the user (the Sidekick says so), and if they're using the mouse or keyboard
+/// right now give them a moment to let go. Returns what to restore afterwards.
+func borrowBegin() -> (CGPoint?, NSRunningApplication?)? {
+    progress(["ev": "borrow"])
+    // A moment for the heads-up to show, then wait until they've stopped typing and moving the mouse for a second:
+    // taking over mid-sentence sends their keystrokes into the target app. If they keep going, don't take over.
+    Thread.sleep(forTimeInterval: 0.9)
+    let anyInput = CGEventType(rawValue: ~0)!
+    let until = Date().addingTimeInterval(8)
+    while CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput) < 1.0 {
+        if Date() > until { progress(["ev": "return"]); return nil }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    return (CGEvent(source: nil)?.location, NSWorkspace.shared.frontmostApplication)
+}
+/// Set when a step needed the real cursor but the user was busy, so it was skipped instead.
+var userBusy = false
+/// Gives the cursor and the front app back.
+func borrowEnd(_ saved: (CGPoint?, NSRunningApplication?), _ w: Win) {
+    if let c = saved.0 { CGWarpMouseCursorPosition(c); CGAssociateMouseAndMouseCursorPosition(1) }
+    if let prev = saved.1, prev.processIdentifier != w.pid, !isRoamies(prev.processIdentifier) { prev.activate(options: []) }
+    progress(["ev": "return"])
+}
+/// What to give back once this run ends, after a step took the real cursor and keyboard.
+var borrowed: (CGPoint?, NSRunningApplication?)? = nil
+/// Runs body with the real cursor and keyboard. They stay borrowed (the app in front) until the run ends: an app in the
+/// background ignores keys sent to it, so a Return after a borrowed fill did nothing and the search never ran.
+@discardableResult
+func withRealCursor<T>(_ body: () -> T) -> T? {
+    guard BG, !fgActive, let w = bgWin, let app = bgApp else { return body() }
+    usedRealCursor = true
+    guard let saved = borrowBegin() else { userBusy = true; return nil }
+    borrowed = saved; fgActive = true
+    _ = bringToFront(w, app)
+    return body()
+}
+/// Gives the cursor and the front app back, if a step borrowed them.
+func giveBack() {
+    guard let saved = borrowed, let w = bgWin else { return }
+    borrowed = nil; fgActive = false
+    borrowEnd(saved, w)
+}
+/// Saves the document in that window without bringing its app forward: AppleScript's save, which document-based
+/// apps (TextEdit, Pages, Numbers, Preview…) support. Only documents that already have a file (no Save dialog).
+func saveInBackground(_ w: Win) -> Bool {
+    guard let bundle = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier else { return false }
+    // The window's own file, from its accessibility info: matches the right document even when several share a name.
+    // TextEdit saves but often never answers the save event, so don't wait for a reply: watch the file change instead.
+    if let axw = axWindow(axApp(w), w), let doc = str(axw, "AXDocument"), let url = URL(string: doc), url.isFileURL {
+        let path = url.path
+        let esc = path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let mtime = { (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date) ?? nil }
+        let before = mtime()
+        let script = """
+        with timeout of 3 seconds
+        tell application id "\(bundle)"
+        repeat with x in documents
+        set p to ""
+        try
+        set p to (path of x) as text
+        end try
+        if p is "\(esc)" or "/private" & p is "\(esc)" or p is "/private\(esc)" then
+        ignoring application responses
+        save x
+        end ignoring
+        return
+        end if
+        end repeat
+        end tell
+        end timeout
+        error "not found"
+        """
+        if run("/usr/bin/osascript", ["-e", script]) == 0 {
+            let until = Date().addingTimeInterval(3)
+            while Date() < until {
+                if let a = mtime(), a != before { return true }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+        }
+    }
+    let title = w.title.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    let script = """
+    with timeout of 8 seconds
+    tell application id "\(bundle)"
+    set d to missing value
+    repeat with x in documents
+    if name of x is "\(title)" or "\(title)" starts with (name of x) then set d to x
+    end repeat
+    if d is missing value then set d to document 1
+    if path of d is missing value then error "no file"
+    save d
+    end tell
+    end timeout
+    """
+    return run("/usr/bin/osascript", ["-e", script]) == 0
+}
+/// Cmd shortcuts in the background: press the app's menu item that has that shortcut (keys sent to a background
+/// app don't reach its menus, so Cmd+S typed the line but never saved). False if no menu item has it.
+func pressMenuShortcut(_ app: AXUIElement, _ combo: String) -> Bool {
+    let parts = combo.lowercased().replacingOccurrences(of: " ", with: "").split(separator: "+").map(String.init)
+    guard let key = parts.last, key.count == 1, parts.contains(where: { ["cmd", "command", "meta", "super"].contains($0) }) else { return false }
+    let shift = parts.contains("shift"), opt = parts.contains { ["opt", "option", "alt"].contains($0) }, ctrl = parts.contains { ["ctrl", "control"].contains($0) }
+    let want = (shift ? 1 : 0) | (opt ? 2 : 0) | (ctrl ? 4 : 0)
+    guard let bar = attr(app, kAXMenuBarAttribute) else { return false }
+    var stack: [(AXUIElement, Int)] = [(bar as! AXUIElement, 0)]
+    var visited = 0
+    while let (el, d) = stack.popLast(), visited < 3000 {
+        visited += 1
+        let a = attrs(el, ["AXMenuItemCmdChar", "AXMenuItemCmdModifiers", kAXEnabledAttribute, kAXChildrenAttribute])
+        if let ch = a[0] as? String, ch.lowercased() == key, let mods = (a[1] as? NSNumber)?.intValue, mods & 8 == 0, mods & 7 == want, (a[2] as? Bool) != false {
+            return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+        }
+        if d < 4, let kids = a[3] as? [AXUIElement] { for k in kids { stack.append((k, d + 1)) } }
+    }
+    return false
+}
 func typeText(_ s: String) {
     for chunk in Array(s.utf16).chunked(16) {
         var u = chunk
@@ -624,7 +1076,7 @@ func typeText(_ s: String) {
         d.keyboardSetUnicodeString(stringLength: u.count, unicodeString: &u)
         up.keyboardSetUnicodeString(stringLength: u.count, unicodeString: &u)
         d.flags = []; up.flags = []
-        d.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
+        send(d); send(up)
         Thread.sleep(forTimeInterval: 0.012)
     }
 }
@@ -634,12 +1086,29 @@ let KEYS: [String: CGKeyCode] = ["return": 36, "enter": 36, "tab": 48, "space": 
     "left": 123, "right": 124, "down": 125, "up": 126, "home": 115, "end": 119, "pageup": 116, "pagedown": 121, "forwarddelete": 117,
     "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
     "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26, "8": 28, "0": 29, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37,
-    "j": 38, "k": 40, "n": 45, "m": 46, "f5": 96]
-/// "cmd+a", "shift+tab", "return".
+    "j": 38, "k": 40, "n": 45, "m": 46, "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101,
+    "f10": 109, "f11": 103, "f12": 111, "=": 24, "-": 27, "/": 44, ".": 47, ",": 43, ";": 41, "'": 39, "[": 33, "]": 30, "\\": 42, "`": 50]
+/// Keys people (and models) name by symbol or word: Calculator's "*" or "multiply" is shift+8. Unknown names
+/// used to fail the whole step list.
+let KEY_ALIASES: [String: String] = ["*": "shift+8", "multiply": "shift+8", "times": "shift+8", "+": "shift+=", "plus": "shift+=", "add": "shift+=",
+    "minus": "-", "subtract": "-", "divide": "/", "slash": "/", "equals": "=", "equal": "=", "period": ".", "dot": ".", "decimal": ".", "comma": ",",
+    "%": "shift+5", "percent": "shift+5", "(": "shift+9", ")": "shift+0", "!": "shift+1", "@": "shift+2", "#": "shift+3", "$": "shift+4",
+    "^": "shift+6", "&": "shift+7", "_": "shift+-", "?": "shift+/", ":": "shift+;", "\"": "shift+'", "<": "shift+,", ">": "shift+.",
+    "{": "shift+[", "}": "shift+]", "|": "shift+\\", "~": "shift+`", "page_up": "pageup", "page_down": "pagedown", "pgup": "pageup", "pgdn": "pagedown",
+    "del": "forwarddelete", "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down", "spacebar": "space", "back": "backspace",
+    // Mac text has no Cmd/Ctrl+End: the end and start of a document are Cmd+Down and Cmd+Up.
+    "cmd+end": "cmd+down", "cmd+home": "cmd+up", "ctrl+end": "cmd+down", "ctrl+home": "cmd+up", "command+end": "cmd+down", "command+home": "cmd+up"]
+/// "cmd+a", "shift+tab", "return", "*", "cmd+end".
 func pressKey(_ combo: String) -> Bool {
     var flags: CGEventFlags = []
     var key: CGKeyCode?
-    for part in combo.lowercased().split(separator: "+").map(String.init) {
+    var c = combo.lowercased().trimmingCharacters(in: .whitespaces).replacingOccurrences(of: " ", with: "")
+    if let a = KEY_ALIASES[c] { c = a }
+    // "+" alone, or "cmd++": the last + is the key itself.
+    var parts = c.split(separator: "+", omittingEmptySubsequences: true).map(String.init)
+    if c.hasSuffix("++") || c == "+" { parts += ["shift", "="] }
+    parts = parts.flatMap { KEY_ALIASES[$0].map { $0.split(separator: "+").map(String.init) } ?? [$0] }
+    for part in parts {
         switch part {
         case "cmd", "command": flags.insert(.maskCommand)
         case "ctrl", "control": flags.insert(.maskControl)
@@ -651,11 +1120,16 @@ func pressKey(_ combo: String) -> Bool {
     guard let k = key else { return false }
     let d = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: true)!, u = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false)!
     d.flags = flags; u.flags = flags
-    d.post(tap: .cghidEventTap); u.post(tap: .cghidEventTap)
+    send(d); send(u)
     Thread.sleep(forTimeInterval: 0.05)
     return true
 }
 func click(_ p: CGPoint) {
+    if inBackground {
+        if bgClick(bgPid!, p) { return }
+        withRealCursor { click(p) }
+        return
+    }
     for t in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
         let e = CGEvent(mouseEventSource: src, mouseType: t, mouseCursorPosition: p, mouseButton: .left)!
         e.flags = []
@@ -682,12 +1156,298 @@ func handsOff(_ pid: pid_t) -> String? {
     return HANDS_OFF[id]
 }
 
+// ---------- permission guide ----------
+// A small panel that sits under System Settings while a Privacy pane is open, holding Roamies' icon
+// so it can be dragged straight into the list (macOS sometimes leaves the app out). Lives until
+// stdin closes (Roamies quit or stopped it), Settings closes, or Accessibility is granted.
+
+enum Pal {
+    static func c(_ hex: Int) -> NSColor {
+        NSColor(srgbRed: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1)
+    }
+    static let bg = c(0x051214), panel = c(0x071a1c), ink = c(0xe8fffa), ink2 = c(0xb4d8d1)
+    static let line = c(0x1d4a48), lineHi = c(0x2f7c74), lineHot = c(0x4fbfa9), accent = c(0x78ffe2)
+}
+
+/// The onboarding's pixel frame: corners cut in two steps of `s` points (same polygon as .px in onboarding.css).
+func pixelPath(_ r: NSRect, _ s: CGFloat = 2) -> NSBezierPath {
+    let (x0, y0, x1, y1) = (r.minX, r.minY, r.maxX, r.maxY)
+    let pts: [(CGFloat, CGFloat)] = [
+        (x0 + 2 * s, y0), (x1 - 2 * s, y0), (x1 - 2 * s, y0 + s), (x1 - s, y0 + s), (x1 - s, y0 + 2 * s), (x1, y0 + 2 * s),
+        (x1, y1 - 2 * s), (x1 - s, y1 - 2 * s), (x1 - s, y1 - s), (x1 - 2 * s, y1 - s), (x1 - 2 * s, y1), (x0 + 2 * s, y1),
+        (x0 + 2 * s, y1 - s), (x0 + s, y1 - s), (x0 + s, y1 - 2 * s), (x0, y1 - 2 * s), (x0, y0 + 2 * s), (x0 + s, y0 + 2 * s),
+        (x0 + s, y0 + s), (x0 + 2 * s, y0 + s),
+    ]
+    let p = NSBezierPath()
+    p.move(to: NSPoint(x: pts[0].0, y: pts[0].1))
+    for q in pts.dropFirst() { p.line(to: NSPoint(x: q.0, y: q.1)) }
+    p.close()
+    return p
+}
+
+func drawFrame(_ r: NSRect, frame: NSColor, fill: NSColor, width: CGFloat = 2) {
+    frame.setFill(); pixelPath(r).fill()
+    fill.setFill(); pixelPath(r.insetBy(dx: width, dy: width)).fill()
+}
+
+func guideEvent(_ o: [String: Any]) {
+    if let d = try? JSONSerialization.data(withJSONObject: o), let t = String(data: d, encoding: .utf8) { print(t) }
+}
+
+final class GuideBack: NSView {
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) { drawFrame(bounds, frame: Pal.lineHi, fill: Pal.panel) }
+}
+
+/// Roamies' icon and name. Dragging it hands System Settings the app bundle, like dragging it from Finder.
+final class DragPill: NSView, NSDraggingSource {
+    let url: URL
+    let icon: NSImage
+    var hot = false { didSet { needsDisplay = true } }
+    var dragging = false { didSet { needsDisplay = true } }
+    init(frame: NSRect, url: URL) {
+        self.url = url
+        icon = NSWorkspace.shared.icon(forFile: url.path)
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Roamies app. Drag into the list above.")
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: dragging ? .closedHand : .openHand) }
+    override func mouseEntered(with event: NSEvent) { hot = true }
+    override func mouseExited(with event: NSEvent) { hot = false }
+    override func draw(_ dirtyRect: NSRect) {
+        drawFrame(bounds, frame: hot || dragging ? Pal.accent : Pal.lineHot, fill: Pal.bg)
+        let side = bounds.height - 16
+        icon.draw(in: NSRect(x: 10, y: 8, width: side, height: side), from: .zero, operation: .sourceOver, fraction: dragging ? 0.35 : 1, respectFlipped: true, hints: nil)
+        let label = NSAttributedString(string: "Roamies", attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold), .foregroundColor: Pal.ink])
+        let sz = label.size()
+        label.draw(at: NSPoint(x: 10 + side + 8, y: (bounds.height - sz.height) / 2))
+    }
+    override func mouseDown(with event: NSEvent) {
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        let img = NSImage(size: NSSize(width: 64, height: 64))
+        img.lockFocus(); icon.draw(in: NSRect(x: 0, y: 0, width: 64, height: 64)); img.unlockFocus()
+        let p = convert(event.locationInWindow, from: nil)
+        item.setDraggingFrame(NSRect(x: p.x - 32, y: p.y - 32, width: 64, height: 64), contents: img)
+        dragging = true
+        window?.invalidateCursorRects(for: self)
+        guideEvent(["event": "drag_started"])
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? [.copy, .link, .generic] : []
+    }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        dragging = false
+        window?.invalidateCursorRects(for: self)
+        guideEvent(["event": "drag_ended", "dropped": !operation.isEmpty])
+    }
+}
+
+final class Guide: NSObject {
+    static let settingsID = "com.apple.systempreferences"
+    let kind: String
+    let preview: Bool
+    let panel: NSPanel
+    let title = NSTextField(labelWithString: ""), body = NSTextField(wrappingLabelWithString: "")
+    var pill: DragPill?
+    var seen = false, missing = 0, done = false
+    var dragging: Bool { pill?.dragging ?? false }
+
+    init(kind: String, app: URL?, preview: Bool) {
+        self.kind = kind
+        self.preview = preview
+        let hasPill = app != nil
+        let size = NSSize(width: hasPill ? 452 : 320, height: 80)
+        panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        super.init()
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.alphaValue = 0
+        let back = GuideBack(frame: NSRect(origin: .zero, size: size))
+        panel.contentView = back
+        var textX: CGFloat = 16
+        if let app {
+            let p = DragPill(frame: NSRect(x: 12, y: 12, width: 132, height: 56), url: app)
+            back.addSubview(p)
+            pill = p
+            textX = 12 + 132 + 14
+        }
+        title.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
+        title.textColor = Pal.ink
+        body.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        body.textColor = Pal.ink2
+        body.maximumNumberOfLines = 2
+        let w = size.width - textX - 14
+        title.frame = NSRect(x: textX, y: 14, width: w, height: 18)
+        body.frame = NSRect(x: textX, y: 34, width: w, height: 34)
+        for t in [title, body] { t.lineBreakMode = .byWordWrapping; back.addSubview(t) }
+        // The guide opens Settings directly (no macOS dialog), so Roamies usually isn't in the list yet.
+        title.stringValue = hasPill ? "Drag me into the list above." : "Add me to the list above."
+        body.stringValue = kind == "screen"
+            ? "Use Screen & System Audio Recording, not the audio-only list."
+            : hasPill ? "Already there? Just switch me on." : "Press + under the list and pick Roamies."
+        panel.setAccessibilityLabel("Roamies permission guide")
+    }
+
+    /// The biggest System Settings window, in AppKit coordinates (origin bottom-left of the main screen).
+    func settingsFrame() -> NSRect? {
+        let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: Guide.settingsID).map { $0.processIdentifier })
+        guard !pids.isEmpty, let main = NSScreen.screens.first else { return nil }
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let rects: [NSRect] = list.compactMap { w in
+            guard (w[kCGWindowLayer as String] as? Int) == 0, let pid = w[kCGWindowOwnerPID as String] as? Int32, pids.contains(pid),
+                  let b = w[kCGWindowBounds as String] as? [String: Double], (b["Width"] ?? 0) > 300, (b["Height"] ?? 0) > 200 else { return nil }
+            let (x, y, ww, hh) = (b["X"] ?? 0, b["Y"] ?? 0, b["Width"] ?? 0, b["Height"] ?? 0)
+            return NSRect(x: x, y: main.frame.maxY - y - hh, width: ww, height: hh)
+        }
+        return rects.max { $0.width * $0.height < $1.width * $1.height }
+    }
+
+    /// Under the window, centred on its content side (right of the sidebar); inside its bottom edge if there's no room below.
+    func place(_ win: NSRect) {
+        let size = panel.frame.size
+        let screen = NSScreen.screens.first { $0.frame.intersects(win) }?.visibleFrame ?? win
+        let sidebar: CGFloat = win.width > 640 ? 220 : 0
+        var x = win.minX + sidebar + (win.width - sidebar - size.width) / 2
+        var y = win.minY - size.height - 10
+        if y < screen.minY { y = win.minY + 14 }
+        x = min(max(x, screen.minX + 8), screen.maxX - size.width - 8)
+        y = min(max(y, screen.minY + 8), screen.maxY - size.height - 8)
+        let to = NSRect(origin: NSPoint(x: x.rounded(), y: y.rounded()), size: size)
+        if to != panel.frame { panel.setFrame(to, display: true) }
+    }
+
+    func show(_ on: Bool) {
+        let target: CGFloat = on ? 1 : 0
+        if panel.alphaValue == target { return }
+        if on { panel.orderFrontRegardless() }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            panel.animator().alphaValue = target
+        }
+    }
+
+    func tick() {
+        if done { return }
+        if kind == "accessibility" && !preview && AXIsProcessTrusted() {
+            done = true
+            title.stringValue = "All set!"
+            body.stringValue = "You can close System Settings."
+            pill?.isHidden = true
+            guideEvent(["event": "granted"])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { self.show(false) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { exit(0) }
+            return
+        }
+        guard let win = settingsFrame() else {
+            missing += 1
+            // Settings closed after it was up (or never opened within a minute): nothing left to guide.
+            if !dragging && ((seen && missing > 8) || missing > 240) { guideEvent(["event": "closed"]); exit(0) }
+            if !dragging { show(false) }
+            return
+        }
+        missing = 0
+        if !seen { seen = true; guideEvent(["event": "attached"]) }
+        place(win)
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        show(dragging || front == Guide.settingsID || front == nil)
+    }
+}
+
+func runGuide(_ rest: [String]) -> Never {
+    // --preview: stay up even when already allowed, to look at the panel.
+    let preview = rest.contains("--preview")
+    let pos = rest.filter { $0 != "--preview" }
+    let kind = pos.first ?? "accessibility"
+    let app = pos.count > 1 && pos[1].hasSuffix(".app") ? URL(fileURLWithPath: pos[1]) : nil
+    let nsApp = NSApplication.shared
+    nsApp.setActivationPolicy(.accessory)
+    let guide = Guide(kind: kind, app: app, preview: preview)
+    // Roamies holds our stdin open; when it closes (stopped, or Roamies quit), go.
+    Thread { while FileHandle.standardInput.availableData.count > 0 {}; exit(0) }.start()
+    Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in guide.tick() }
+    guide.tick()
+    nsApp.run()
+    exit(0)
+}
+
+// ---------- secrets ----------
+// The user's own API keys (Fish Audio) live in their login keychain: encrypted at rest, locked with their Mac
+// login, and readable without a prompt only by this signed helper. A secret comes in on stdin and goes out on
+// stdout, never in arguments (other processes can read those).
+let secretService = "com.kenkai.roamies"
+func secretName(_ i: Int) -> String {
+    guard args.count > i, args[i].range(of: "^[a-z0-9-]{1,40}$", options: .regularExpression) != nil else { fail("bad secret name") }
+    return args[i]
+}
+func secretQuery(_ name: String) -> [String: Any] {
+    [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: secretService, kSecAttrAccount as String: name]
+}
+
 // ---------- commands ----------
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let cmd = args.first else { fail("no command") }
 
 switch cmd {
+// --self-test checks which of an app's windows is used and when typing may go ahead, with made-up cases; exits 1 on a failure.
+case "--self-test":
+    var bad = 0
+    func check(_ name: String, _ ok: Bool) { print("\(ok ? "ok" : "FAIL") \(name)"); if !ok { bad += 1 } }
+    let win = { (id: Int, title: String, w: Double, h: Double) in Win(id: id, pid: 1, app: "App", title: title, x: 0, y: 0, w: w, h: h) }
+    check("a small untitled button over the main window is passed over", mainWindow([win(1, "", 183, 88), win(2, "CapCut", 1800, 1066)])?.id == 2)
+    check("even when the main window is untitled", mainWindow([win(1, "", 183, 88), win(2, "", 1800, 1066)])?.id == 2)
+    check("a titled small window in front is kept", mainWindow([win(1, "Export", 300, 200), win(2, "Doc", 1800, 1066)])?.id == 1)
+    check("a sizeable untitled window in front is kept", mainWindow([win(1, "", 900, 600), win(2, "Doc", 1800, 1066)])?.id == 1)
+    check("an app with only a small window still has it", mainWindow([win(1, "", 183, 88)])?.id == 1)
+    let main = Win(id: 2, pid: 1, app: "CapCut", title: "CapCut", x: 0, y: 39, w: 1800, h: 1066), badge = Win(id: 1, pid: 1, app: "CapCut", title: "", x: 1625, y: 1029, w: 183, h: 88)
+    check("a capture that also shows a child window maps over both", shotArea(main, [badge, main], [1568, 935]) == CGRect(x: 0, y: 39, width: 1808, height: 1078))
+    check("a capture of the window alone maps over the window", shotArea(main, [badge, main], [1568, 929]) == nil)
+    // Regression: CapCut's Scale box is invisible to accessibility, so typing after clicking it was refused every time.
+    check("typing after a click in an app that hides its fields", mayType(editable: false, focusRole: "AXWindow", clickedSpot: true))
+    check("no typing in such an app without a click first", !mayType(editable: false, focusRole: "AXWindow", clickedSpot: false))
+    check("no typing on a web page outside a field, even after a click", !mayType(editable: false, focusRole: "AXWebArea", clickedSpot: true))
+    check("typing in a real text field", mayType(editable: true, focusRole: "AXTextField", clickedSpot: false))
+    // Regression: click_text "Speed" (a tab CapCut hides from accessibility) clicked a clip named "MTLSVideoP:speed.mp4".
+    check("a word inside a file name isn't a word match", matchScore("mtlsvideop:speed.mp4", "speed") == 2)
+    check("so click_text won't click it", !clickMatch(["match": ["exact", "word", "partial"][matchScore("mtlsvideop:speed.mp4", "speed")]]))
+    check("inside a longer word isn't clickable", !clickMatch(["match": ["exact", "word", "partial"][matchScore("following", "follow")]]))
+    check("the whole label matches", matchScore("speed", "speed") == 0)
+    check("a whole word in a label matches", matchScore("save changes", "save") == 1 && matchScore("speed:", "speed") == 1 && matchScore("next \u{2192}", "next") == 1)
+    check("an amount with symbols matches", matchScore("total $1,250", "$1,250") == 1)
+    // Waits after a click or key end early once the page reacts, wherever they are; others always run in full.
+    check("wait after a click, before a screenshot, can end early", reactWaits(["click_at", "wait", "take_screenshot"]) == [1])
+    check("wait at the end after a key can end early", reactWaits(["fill", "key", "wait"]) == [2])
+    check("a wait first or after typing runs in full", reactWaits(["wait", "type", "wait", "read_window"]).isEmpty)
+    check("each wait after a click counts", reactWaits(["click_at", "wait", "click_at", "wait", "take_screenshot"]) == [1, 3])
+    // A guess fitted to the pixels: a dark page with a light square at 30,10 (20×20) and a smaller one at 70,40 (6×6).
+    func canvas(_ w: Int, _ h: Int, _ rects: [CGRect]) -> [UInt8] {
+        var b = [UInt8](repeating: 0, count: w * h * 4)
+        for i in 0 ..< w * h { b[i * 4] = 22; b[i * 4 + 1] = 24; b[i * 4 + 2] = 29; b[i * 4 + 3] = 255 }
+        for r in rects { for y in Int(r.minY) ..< Int(r.maxY) { for x in Int(r.minX) ..< Int(r.maxX) { let i = (y * w + x) * 4; b[i] = 230; b[i + 1] = 230; b[i + 2] = 230 } } }
+        return b
+    }
+    let img = canvas(100, 60, [CGRect(x: 30, y: 10, width: 20, height: 20), CGRect(x: 70, y: 40, width: 6, height: 6)])
+    check("a guess a few pixels off fits the square", fitBox(img, 100, 60, CGRect(x: 25, y: 5, width: 20, height: 20), join: 0) == CGRect(x: 30, y: 10, width: 20, height: 20))
+    check("a loose guess round a small dot fits the dot", fitBox(img, 100, 60, CGRect(x: 63, y: 33, width: 20, height: 20), join: 0) == CGRect(x: 70, y: 40, width: 6, height: 6))
+    check("a guess on empty space fits nothing", fitBox(canvas(100, 60, [CGRect(x: 2, y: 2, width: 4, height: 4)]), 100, 60, CGRect(x: 60, y: 30, width: 20, height: 20), join: 0) == nil)
+    // Two strokes 2 px apart: joined into one icon when the guess is icon-sized, kept apart for a letter-sized guess.
+    let strokes = canvas(80, 40, [CGRect(x: 20, y: 10, width: 6, height: 20), CGRect(x: 28, y: 10, width: 6, height: 20)])
+    check("an icon's strokes join", fitBox(strokes, 80, 40, CGRect(x: 18, y: 8, width: 18, height: 24), join: 3) == CGRect(x: 20, y: 10, width: 14, height: 20))
+    check("a letter-sized guess keeps neighbours apart", fitBox(strokes, 80, 40, CGRect(x: 19, y: 9, width: 8, height: 22), join: 0) == CGRect(x: 20, y: 10, width: 6, height: 20))
+    exit(bad == 0 ? 0 : 1)
+
 case "trusted":
     let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: args.contains("--prompt")] as CFDictionary
     out(["ok": true, "trusted": AXIsProcessTrustedWithOptions(opts)])
@@ -696,6 +1456,39 @@ case "windows":
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
     out(["ok": true, "windows": windows().prefix(30).map { var i = winInfo($0); if $0.pid == front { i["frontApp"] = true }; return i }])
 
+// Where the user is right now, for each message's live state: the app in front (never Roamies), its focused
+// window's title, and for a browser the page's address. Accessibility for the title and address; the window list
+// (title only with Screen Recording) as a fallback. Fast, read-only, never focuses anything.
+case "front":
+    var o: [String: Any] = ["ok": true]
+    let wins = windows()
+    let frontPid = NSWorkspace.shared.frontmostApplication.flatMap { isRoamies($0.processIdentifier) ? nil : $0.processIdentifier }
+    guard let pid = frontPid ?? wins.first?.pid, let app = NSRunningApplication(processIdentifier: pid) else { out(o) }
+    o["app"] = app.localizedName ?? "?"
+    if let b = app.bundleIdentifier { o["bundle"] = b }
+    let ax = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(ax, 0.25)
+    var title = wins.first { $0.pid == pid }?.title ?? ""
+    if let w = attr(ax, kAXFocusedWindowAttribute) {
+        let win = w as! AXUIElement
+        if let t = str(win, kAXTitleAttribute) { title = t }
+        // Browsers put the address on the window (Safari) or on the web area inside it (Chromium browsers).
+        if BROWSERS.contains(app.localizedName ?? "") {
+            var url = str(win, "AXURL") ?? (attr(win, "AXURL") as? URL)?.absoluteString
+            if url == nil {
+                var queue: [AXUIElement] = [win], seen = 0
+                while url == nil, !queue.isEmpty, seen < 400 {
+                    let el = queue.removeFirst(); seen += 1
+                    if str(el, kAXRoleAttribute) == "AXWebArea" { url = (attr(el, "AXURL") as? URL)?.absoluteString ?? str(el, "AXURL"); if url != nil { break } }
+                    if let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids.prefix(40)) }
+                }
+            }
+            if let u = url { o["url"] = u }
+        }
+    }
+    if !title.isEmpty { o["title"] = title }
+    out(o)
+
 case "locate":
     guard args.count >= 2 else { fail("usage: locate <target>") }
     if args[1] == "screen" { out(["ok": true, "what": "screen"]) }
@@ -703,17 +1496,51 @@ case "locate":
     out(["ok": true, "window": winInfo(w)])
 
 case "capture":
-    guard args.count >= 3 else { fail("usage: capture <out> <target>") }
-    let file = args[1], target = args[2]
+    // capture <out> <target> [max]: with max, the image is shrunk here to at most max px on its long side
+    // (in-process, no extra sips runs) and its final pixel size is returned as "pixels".
+    // capture <out> <target> [max] [thumb thumbMax]: thumb is a second, smaller copy for the Sidekick to show.
+    guard args.count >= 3 else { fail("usage: capture <out> <target> [max] [thumb thumbMax]") }
+    let file = args[1], target = args[2], maxPx = args.count >= 4 ? Int(args[3]) : nil
+    let thumb = args.count >= 5 ? args[4] : nil, thumbMax = args.count >= 6 ? Int(args[5]) ?? 900 : 900
+    func makeThumb() {
+        guard let thumb, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: file) as CFURL, nil) else { return }
+        let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: thumbMax, kCGImageSourceCreateThumbnailWithTransform: true]
+        guard let img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary),
+              let dst = CGImageDestinationCreateWithURL(URL(fileURLWithPath: thumb) as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dst, img, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
+        _ = CGImageDestinationFinalize(dst)
+    }
+    func shrink() -> [Int]? {
+        guard let maxPx, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: file) as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let pw = props[kCGImagePropertyPixelWidth] as? Int, let ph = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        if max(pw, ph) <= maxPx { return [pw, ph] }
+        let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: maxPx, kCGImageSourceCreateThumbnailWithTransform: true]
+        guard let img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary),
+              let dst = CGImageDestinationCreateWithURL(URL(fileURLWithPath: file) as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dst, img, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+        return CGImageDestinationFinalize(dst) ? [img.width, img.height] : nil
+    }
     if target == "screen" {
-        guard run("/usr/sbin/screencapture", ["-x", "-t", "jpg", file]) == 0 else { fail("Screen capture failed. Roamies may need Screen Recording permission.") }
-        // screencapture with one file shoots the main display; its bounds (points) let the caller map pixels back.
+        // The main display without Roamies on it (shared/shot.swift); older macOS: screencapture, Roamies and all.
+        let px = Shot.capture(nil, to: file, png: false, maxPx: maxPx)
+        if px == nil { guard run("/usr/sbin/screencapture", ["-x", "-t", "jpg", file]) == 0 else { fail("Screen capture failed. Roamies may need Screen Recording permission.") } }
+        // Its bounds (points) let the caller map pixels back.
         let d = CGDisplayBounds(CGMainDisplayID())
-        out(["ok": true, "file": file, "what": "screen", "bounds": [Int(d.minX), Int(d.minY), Int(d.width), Int(d.height)]])
+        var o: [String: Any] = ["ok": true, "file": file, "what": "screen", "bounds": [Int(d.minX), Int(d.minY), Int(d.width), Int(d.height)]]
+        if let px = px ?? shrink() { o["pixels"] = px }
+        makeThumb()
+        out(o)
     }
     guard let w = resolve(target) else { fail("No matching window is open\(target.hasPrefix("app:") ? " for \(target.dropFirst(4))" : "").") }
     guard run("/usr/sbin/screencapture", ["-x", "-o", "-t", "jpg", "-l", String(w.id), file]) == 0 else { fail("Window capture failed. Roamies may need Screen Recording permission.") }
-    out(["ok": true, "file": file, "window": winInfo(w)])
+    var o: [String: Any] = ["ok": true, "file": file, "window": winInfo(w)]
+    if let px = shrink() {
+        o["pixels"] = px
+        if let r = shotArea(w, windows(), px) { o["area"] = [Int(r.minX), Int(r.minY), Int(r.width), Int(r.height)] }
+    }
+    makeThumb()
+    out(o)
 
 case "select":
     guard args.count >= 2 else { fail("usage: select <out>") }
@@ -727,7 +1554,10 @@ case "ui":
     guard args.count >= 2, let w = resolve(args[1]) else { fail("No matching window is open.") }
     let uiApp = axApp(w)
     let items = walk(uiApp, w).map { $0.1 }
-    out(["ok": true, "window": winInfo(w), "controls": items, "texts": pageText(uiApp, w, cap: 5000), "elsewhere": offscreenText(uiApp, w, cap: 4000), "note": items.isEmpty ? "This app shares no controls. Use a screenshot plus click at coordinates instead." : ""])
+    // ui <target> controls: just the controls (to re-find ids before acting), without the page's text.
+    if args.count >= 3, args[2] == "controls" { out(["ok": true, "window": winInfo(w), "controls": items]) }
+    let scan = scanText(uiApp, w)
+    out(["ok": true, "window": winInfo(w), "controls": items, "texts": pageText(uiApp, w, cap: 5000, scan: scan), "elsewhere": offscreenText(uiApp, w, cap: 4000, scan: scan), "note": items.isEmpty ? "This app shares no controls. Use a screenshot plus click at coordinates instead." : ""])
 
 case "locate-control":
     guard AXIsProcessTrusted() else { fail("Roamies needs Accessibility permission to read other apps.") }
@@ -735,6 +1565,29 @@ case "locate-control":
     let items = walk(axApp(w), w)
     guard id >= 1, id <= items.count else { fail("No control \(id) in \(w.app). Read the window again.") }
     out(["ok": true, "window": winInfo(w), "control": items[id - 1].1])
+
+case "refine":
+    // refine '[[x,y,w,h],…]' [window:<id>]: boxes guessed from a screenshot (global points) fitted to what's really
+    // drawn there; null where nothing clear is there. With a window: its own pixels, as its screenshot showed them.
+    guard args.count >= 2, let data = args[1].data(using: .utf8), let list = (try? JSONSerialization.jsonObject(with: data)) as? [[Double]] else { fail("usage: refine '[[x,y,w,h],...]' [window:<id>]") }
+    let shown = args.count >= 3 ? resolve(args[2]).flatMap { pixelsOf($0) } : nil
+    let fitted: [Any] = list.map { b -> Any in
+        guard b.count == 4, b[2] > 0, b[3] > 0 else { return NSNull() }
+        let g = CGRect(x: b[0], y: b[1], width: b[2], height: b[3])
+        if let (img, area) = shown { return fitRect(in: img, area: area, guess: g).map { r in [r.minX, r.minY, r.width, r.height].map { ($0 * 10).rounded() / 10 } } ?? NSNull() }
+        let pad = max(12, 0.6 * max(g.width, g.height))
+        let region = onDisplay(g.insetBy(dx: -pad, dy: -pad))
+        guard !region.isEmpty, let img = Shot.image(region), let r = fitRect(in: img, area: region, guess: g) else { return NSNull() }
+        return [r.minX, r.minY, r.width, r.height].map { ($0 * 10).rounded() / 10 }
+    }
+    out(["ok": true, "boxes": fitted])
+
+case "ocr-find":
+    // ocr-find <target> <text> [all]: the text read off a window ('screen': the main display), with exact boxes.
+    guard args.count >= 3 else { fail("usage: ocr-find <target> <text> [all]") }
+    let ocrWin: Win? = args[1] == "screen" ? nil : resolve(args[1])
+    if args[1] != "screen" && ocrWin == nil { fail("No matching window is open.") }
+    out(["ok": true, "matches": ocrFind(ocrWin, args[2], all: args.count >= 4 && args[3] == "all")])
 
 case "find-text":
     // Looks through every window of the app ("app:X"), or every window on screen ("screen"), front to back,
@@ -776,8 +1629,9 @@ case "act":
     if let name = handsOff(w.pid) {
         fail("Blocked for safety: I can point at things in \(name), but I never type or click in it. Show the user where to click instead.")
     }
-    // Bring the target app forward so keystrokes land there, not in Roamies.
+    // Bring the target app forward so keystrokes land there, not in Roamies (in background mode it stays behind).
     let app = axApp(w)
+    bgWin = w; bgApp = app; bgPid = w.pid
     // Keys and clicks go to whichever app is in front, so the target must really be there first.
     // activate() alone is only a request since macOS 14 and is often ignored for a background helper.
     if !bringToFront(w, app) {
@@ -785,18 +1639,53 @@ case "act":
     }
     // With several windows of one app, keystrokes go to its main window: make that the one we read.
     if let axw = axWindow(app, w), (attr(axw, kAXMainAttribute) as? Bool) != true {
-        AXUIElementPerformAction(axw, kAXRaiseAction as CFString)
+        if !BG { AXUIElementPerformAction(axw, kAXRaiseAction as CFString) }
         AXUIElementSetAttributeValue(axw, kAXMainAttribute as CFString, kCFBooleanTrue)
         Thread.sleep(forTimeInterval: 0.15)
     }
     var controls = walk(app, w)
     var done: [String] = []
+    progress(["ev": "start", "window": winInfo(w), "steps": steps.count])
+    // What a step is about to touch (global points) and what it types. Password fields only send dots.
+    func emitStep(_ i: Int, _ what: String, _ e: AXUIElement?, at: CGPoint? = nil, label: String = "", text: String? = nil) {
+        var d: [String: Any] = ["ev": "step", "i": i, "do": what, "label": String(label.prefix(60))]
+        if let e, let f = frame(e) { d["bounds"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)] }
+        else if let p = at { d["bounds"] = [Int(p.x) - 6, Int(p.y) - 6, 12, 12] }
+        if let t = text {
+            let secure = e.map { axRole($0) == "AXSecureTextField" || str($0, kAXSubroleAttribute) == "AXSecureTextField" } ?? false
+            d["text"] = secure ? String(repeating: "•", count: min(t.count, 24)) : String(t.prefix(80))
+            if secure { d["secure"] = true }
+        }
+        progress(d)
+    }
     func el(_ s: [String: Any]) -> (AXUIElement, [String: Any])? {
         guard let id = s["id"] as? Int, id >= 1, id <= controls.count else { return nil }
         return controls[id - 1]
     }
+    // A wait right after a click or key ("click Sign in, wait 2, screenshot") is there for the page to react. It ends
+    // as soon as the page has changed from how it was before that action and has held still; if nothing changes it
+    // waits the full time, as before.
+    func pageSig() -> String {
+        let cur = resolve(target) ?? w
+        return "\(cur.id)|\(cur.title)#" + walk(cur.pid == w.pid ? app : axApp(cur), cur).map { "\($0.1["role"] ?? "")|\($0.1["label"] ?? "")" }.joined(separator: ";")
+    }
+    let earlyWaits = reactWaits(steps.map { $0["do"] as? String ?? "" })
+    var sigBefore: String?
+    var clickedSpot = false
     for (i, s) in steps.enumerated() {
         let what = s["do"] as? String ?? ""
+        usedRealCursor = false
+        userBusy = false
+        defer { if usedRealCursor, !done.isEmpty { done[done.count - 1] += " (needed the real cursor)" } }
+        defer {
+            if userBusy {
+                out(["ok": false, "error": "Step \(i + 1) needs the real mouse, but the user was typing or using the mouse, so I didn't take over (their keys would have gone into \(w.app)). Nothing after it ran. Tell them, and offer to finish when they're free.", "done": done])
+            }
+        }
+        if earlyWaits.contains(i + 1) { sigBefore = pageSig() }
+        // A click at a spot only vouches for the typing that follows it (keys like cmd+a and waits in between are fine);
+        // any step that moves focus elsewhere ends it.
+        if !["click_at", "key", "wait", "type"].contains(what) { clickedSpot = false }
         // An earlier step may have switched apps (a click, cmd+tab, Spotlight); check before every action.
         if what != "wait", let front = NSWorkspace.shared.frontmostApplication, let name = handsOff(front.processIdentifier) {
             out(["ok": false, "error": "Blocked for safety: \(name) came to the front, and I never type or click in it.", "done": done])
@@ -815,6 +1704,7 @@ case "act":
         switch what {
         case "focus", "click", "set", "press_button":
             guard let (e, info) = el(s) else { out(["ok": false, "error": "Step \(i + 1): no control with id \(s["id"] ?? "?"). Call read_window again.", "done": done]) }
+            emitStep(i, what, e, label: (info["label"] as? String) ?? "", text: what == "set" ? s["text"] as? String : nil)
             if (what == "click" || what == "press_button"), risky((info["label"] as? String) ?? ""), (s["confirmed"] as? Bool) != true {
                 out(["ok": false, "error": "Stopped before clicking \"\(info["label"] ?? "")\": it could delete, pay, send or sign out, and the user hasn't said yes to that. Tell them, and let them click it themselves.", "done": done])
             }
@@ -845,22 +1735,26 @@ case "act":
             let q = s["text"] as? String ?? ""
             var hit: (AXUIElement, [String: Any])?
             // A checkbox or radio by its label: press the control itself; clicking the words doesn't always tick it.
-            if let box = controls.first(where: { ["AXCheckBox", "AXRadioButton"].contains(axRole($0.0)) && fold(($0.1["label"] as? String) ?? "") == fold(q) && ($0.1["offscreen"] as? Bool) != true }) {
+            // Browser tabs are radio buttons too (a tab titled "Sign in"), so a box inside the web page comes first, and
+            // one outside it only when the words aren't found in the page.
+            let boxes = controls.filter { ["AXCheckBox", "AXRadioButton"].contains(axRole($0.0)) && fold(($0.1["label"] as? String) ?? "") == fold(q) && ($0.1["offscreen"] as? Bool) != true }
+            if let box = boxes.first(where: { inWebPage($0.0) }) {
                 hit = (box.0, ["text": box.1["label"] ?? q])
             } else if let near = s["near"] as? String, !near.isEmpty {
                 // Many matches (a "Reply" under every post): the one that goes with the near text.
                 guard let a = anchorFrame(app, w, near) else {
                     out(["ok": false, "error": "Step \(i + 1): no text \"\(near)\" on this page to find \"\(q)\" near.", "done": done])
                 }
-                let all = findTextEls(app, w, q, hidden: true, limit: 200).filter { wholeMatch($0.1, q) }
+                let all = findTextEls(app, w, q, hidden: true, limit: 200).filter { clickMatch($0.1) }
                 let best = all.first?.1["match"] as? String
                 hit = nearestAfter(a, all.filter { ($0.1["match"] as? String) == best })
                 if let (e, _) = hit, let f = frame(e), !CGRect(x: w.x, y: w.y, width: w.w, height: w.h).contains(CGPoint(x: f.midX, y: f.midY)) {
                     AXUIElementPerformAction(e, "AXScrollToVisible" as CFString); Thread.sleep(forTimeInterval: 0.3)
                 }
             } else {
-                hit = findTextEls(app, w, q).first(where: { wholeMatch($0.1, q) })
-                if hit == nil, !q.isEmpty, scrollToText(app, w, q) { hit = findTextEls(app, w, q).first(where: { wholeMatch($0.1, q) }) }
+                hit = findTextEls(app, w, q).first(where: { clickMatch($0.1) })
+                if let box = boxes.first, hit == nil || !inWebPage(hit!.0) { hit = (box.0, ["text": box.1["label"] ?? q]) }
+                if hit == nil, !q.isEmpty, scrollToText(app, w, q) { hit = findTextEls(app, w, q).first(where: { clickMatch($0.1) }) }
             }
             guard !q.isEmpty, let (e, info) = hit else {
                 out(["ok": false, "error": "Step \(i + 1): no visible text \"\(s["text"] ?? "")\" in \(w.app). Check the exact words with a screenshot or read_window.", "done": done])
@@ -868,6 +1762,7 @@ case "act":
             if risky((info["text"] as? String) ?? q), (s["confirmed"] as? Bool) != true {
                 out(["ok": false, "error": "Stopped before clicking \"\(info["text"] ?? q)\": it could delete, pay, send or sign out, and the user hasn't said yes to that. Tell them, and let them click it themselves.", "done": done])
             }
+            emitStep(i, "click_text", e, label: (info["text"] as? String) ?? q)
             if !pressText(e) {
                 guard let f = frame(e) else { out(["ok": false, "error": "Step \(i + 1): couldn't click \"\(q)\".", "done": done]) }
                 let p = CGPoint(x: f.midX, y: f.midY)
@@ -881,10 +1776,25 @@ case "act":
             controls = walk(app, w)
         case "type":
             // Typing outside a text field fires page shortcuts (YouTube's k pauses, Cmd-less digits switch views).
-            guard isEditable(focusedEl(app)) else {
-                out(["ok": false, "error": "Step \(i + 1): the cursor isn't in a text field, so typing would go nowhere. Use {do:'fill', field, text} to fill a field by its label.", "done": done])
+            let focus = focusedEl(app), hidden = !isEditable(focus)
+            guard mayType(editable: !hidden, focusRole: focus.map { axRole($0) }, clickedSpot: clickedSpot) else {
+                let opaque = focus.map { ["AXWindow", "AXApplication"].contains(axRole($0)) } ?? true
+                let tip = opaque ? "This app doesn't show its fields: click_at the field (from a screenshot) as the step right before typing." : "Use {do:'fill', field, text} to fill a field by its label."
+                out(["ok": false, "error": "Step \(i + 1): the cursor isn't in a text field, so typing would go nowhere. \(tip)", "done": done])
             }
-            typeText(s["text"] as? String ?? ""); done.append("typed text")
+            let text = s["text"] as? String ?? "", into = focusedEl(app), before = into.flatMap { str($0, kAXValueAttribute) }
+            emitStep(i, "type", into, text: text)
+            typeText(text)
+            // Typing the app dropped (some ignore keys sent in the background) must stop here: a following
+            // Return would submit whatever the field held before.
+            if let into, let before, !text.isEmpty, axRole(into) != "AXSecureTextField", str(into, kAXSubroleAttribute) != "AXSecureTextField" {
+                Thread.sleep(forTimeInterval: 0.12)
+                let now = str(into, kAXValueAttribute) ?? before
+                if now == before, !fold(now).contains(fold(text).prefix(40)) {
+                    out(["ok": false, "error": "Step \(i + 1): typed, but the text field still shows \"\(now.prefix(80))\", so I stopped before the next step. Use {do:'fill', field, text} instead, or the open tool for a web address or a site's search results page.", "done": done])
+                }
+            }
+            done.append(hidden ? "typed text (the app doesn't show its fields, so check the result on screen)" : "typed text")
         case "fill":
             // A form field by its label, placeholder or id: put the cursor in it, replace its text, check it took.
             let text = s["text"] as? String ?? ""
@@ -906,7 +1816,19 @@ case "act":
                 out(["ok": false, "error": "Step \(i + 1): no text field called \"\(name)\" here. Check its label with read_window.", "done": done])
             }
             let label = (info["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? name
-            let r = typeInto(app, e, text)
+            emitStep(i, "fill", e, label: label, text: text)
+            let isDate = ["AXDateField", "AXTimeField", "AXDateTimeArea"].contains(axRole(e))
+            func took(_ r: (ok: Bool, shows: String)) -> Bool {
+                guard r.ok else { return false }
+                let sh = r.shows.trimmingCharacters(in: .whitespacesAndNewlines)
+                if axRole(e) == "AXSecureTextField" || str(e, kAXSubroleAttribute) == "AXSecureTextField" { return sh.isEmpty || sh.count == text.count }
+                if ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(axRole(e)) { return (sh.isEmpty && text.isEmpty) || fold(sh).contains(fold(text).prefix(40)) }
+                return true
+            }
+            let busy = (ok: false, shows: "")
+            var r = inBackground && isDate ? withRealCursor { typeInto(app, e, text) } ?? busy : typeInto(app, e, text)
+            if inBackground, !userBusy, !took(r) { r = withRealCursor { typeInto(app, e, text) } ?? busy }
+            if userBusy { break }
             if !r.ok { out(["ok": false, "error": "Step \(i + 1): couldn't put the cursor in \"\(label)\", so nothing was typed.", "done": done]) }
             let shows = r.shows.trimmingCharacters(in: .whitespacesAndNewlines)
             // Password fields show dots: the right number of them is a match. (They're secure fields, so the check
@@ -940,6 +1862,7 @@ case "act":
                 out(["ok": false, "error": "Step \(i + 1): no dropdown called \"\(name)\" here, or no option given. Check with read_window.", "done": done])
             }
             let label = (info["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? name
+            emitStep(i, "choose", e, label: label, text: option)
             if risky(option), (s["confirmed"] as? Bool) != true {
                 out(["ok": false, "error": "Stopped before choosing \"\(option)\": it could delete, pay, send or sign out, and the user hasn't said yes to that.", "done": done])
             }
@@ -980,14 +1903,24 @@ case "act":
             if let (e, _) = el(s), let f = frame(e), let c = inWin(f) { p = c }
             else if let q = s["text"] as? String, let c = findTextEls(app, w, q).compactMap({ frame($0.0).flatMap(inWin) }).first { p = c }
             let (dy, dx): (Int32, Int32) = dir == "up" ? (3, 0) : dir == "left" ? (0, 3) : dir == "right" ? (0, -3) : (-3, 0)
+            emitStep(i, "scroll", nil, at: p, label: (s["to_end"] as? Bool) == true ? "\(dir) to the end" : dir)
             if (s["to_end"] as? Bool) == true, dir == "up" || dir == "down" {
                 // To the very end (or top): keep scrolling, giving a feed time to load more, until nothing changes.
                 let sign: Int32 = dir == "up" ? 1 : -1, deadline = Date().addingTimeInterval(25)
                 var last = "", same = 0, rounds = 0
+                // In the background, one quiet try first; if the page didn't move, the rest uses the real cursor.
+                if inBackground {
+                    let before = pageText(app, w, cap: 4000).joined(separator: "|")
+                    for _ in 0..<4 { moveTo(p); if let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: sign * 1500, wheel2: 0, wheel3: 0) { e.flags = []; sendScroll(e) }; Thread.sleep(forTimeInterval: 0.05) }
+                    Thread.sleep(forTimeInterval: 0.5)
+                    last = pageText(app, w, cap: 4000).joined(separator: "|")
+                    if last == before { usedRealCursor = true; fgActive = false }
+                }
+                if BG, usedRealCursor, !fgActive, withRealCursor({ true }) == nil { usedRealCursor = false }
                 while Date() < deadline, same < 2 {
                     for _ in 0..<4 {
-                        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-                        if let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: sign * 1500, wheel2: 0, wheel3: 0) { e.flags = []; e.post(tap: .cghidEventTap) }
+                        moveTo(p)
+                        if let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: sign * 1500, wheel2: 0, wheel3: 0) { e.flags = []; sendScroll(e) }
                         Thread.sleep(forTimeInterval: 0.05)
                     }
                     Thread.sleep(forTimeInterval: 0.9)
@@ -999,20 +1932,48 @@ case "act":
                 controls = walk(app, w)
                 continue
             }
+            let before = inBackground ? pageText(app, w, cap: 4000).joined(separator: "|") : ""
             for _ in 0..<n { scrollAt(p, dy: dy, dx: dx); Thread.sleep(forTimeInterval: 0.04) }
             Thread.sleep(forTimeInterval: 0.25)
+            // Nothing moved in the background: scroll again with the real cursor.
+            if inBackground, pageText(app, w, cap: 4000).joined(separator: "|") == before {
+                withRealCursor { for _ in 0..<n { scrollAt(p, dy: dy, dx: dx); Thread.sleep(forTimeInterval: 0.04) }; Thread.sleep(forTimeInterval: 0.25) }
+            }
             done.append("scrolled \(dir)")
             controls = walk(app, w)
         case "key":
+            emitStep(i, "key", nil, label: s["key"] as? String ?? "")
+            let combo = (s["key"] as? String ?? "").lowercased().replacingOccurrences(of: " ", with: "")
+            // Cmd+S in the background: its menu item is greyed out while the app is behind, so ask the app to save
+            // its front document directly (no dialog for one that already has a file; a new one still needs the cursor).
+            if inBackground, ["cmd+s", "command+s"].contains(combo), saveInBackground(w) { done.append("pressed \(s["key"]!) (saved)"); break }
+            if inBackground, ["cmd+s", "command+s"].contains(combo) { _ = withRealCursor { pressKey(combo) }; done.append("pressed \(s["key"]!)"); break }
+            if inBackground, pressMenuShortcut(app, s["key"] as? String ?? "") { done.append("pressed \(s["key"]!)"); break }
             guard pressKey(s["key"] as? String ?? "") else { out(["ok": false, "error": "Step \(i + 1): unknown key \(s["key"] ?? "")", "done": done]) }
             done.append("pressed \(s["key"]!)")
         case "click_at":
             // Points relative to the window's top-left, or global screen points when "global" is set.
             guard let x = s["x"] as? Double, let y = s["y"] as? Double else { out(["ok": false, "error": "Step \(i + 1): click_at needs x and y", "done": done]) }
             let global = s["global"] as? Bool ?? false
+            emitStep(i, "click_at", nil, at: global ? CGPoint(x: x, y: y) : CGPoint(x: w.x + x, y: w.y + y))
             click(global ? CGPoint(x: x, y: y) : CGPoint(x: w.x + x, y: w.y + y)); done.append("clicked at \(Int(x)),\(Int(y))")
+            clickedSpot = true
         case "wait":
-            Thread.sleep(forTimeInterval: min(5, (s["seconds"] as? Double) ?? 0.5)); done.append("waited")
+            let secs = min(5, (s["seconds"] as? Double) ?? 0.5)
+            if let before = sigBefore, earlyWaits.contains(i) {
+                defer { sigBefore = nil }
+                let end = Date().addingTimeInterval(secs)
+                var last = "", same = 0
+                while Date() < end {
+                    let now = pageSig()
+                    if now != before { same = now == last ? same + 1 : 0; if same >= 2 { break } }
+                    last = now
+                    Thread.sleep(forTimeInterval: 0.15)
+                }
+            } else {
+                Thread.sleep(forTimeInterval: secs)
+            }
+            done.append("waited")
         default:
             out(["ok": false, "error": "Step \(i + 1): unknown action \(what)", "done": done])
         }
@@ -1026,6 +1987,48 @@ case "act":
         out(["ok": true, "done": done, "window": winInfo(w2), "controls": now, "texts": pageText(app2, w2, cap: 2000)])
     }
     out(["ok": true, "done": done, "window": winInfo(w)])
+
+case "guide":
+    runGuide(Array(args.dropFirst()))
+
+case "secret-get":
+    var q = secretQuery(secretName(1))
+    q[kSecReturnData as String] = true
+    q[kSecMatchLimit as String] = kSecMatchLimitOne
+    var item: CFTypeRef?
+    let st = SecItemCopyMatching(q as CFDictionary, &item)
+    if st == errSecItemNotFound { out(["ok": true, "found": false]) }
+    guard st == errSecSuccess, let data = item as? Data, let value = String(data: data, encoding: .utf8) else { fail("keychain read failed (\(st))") }
+    out(["ok": true, "found": true, "value": value])
+
+case "secret-set":
+    let name = secretName(1)
+    let raw = FileHandle.standardInput.readDataToEndOfFile()
+    guard let text = String(data: raw, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty, text.utf8.count <= 4096 else { fail("no secret on stdin") }
+    let data = Data(text.utf8)
+    var st = SecItemUpdate(secretQuery(name) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+    if st == errSecItemNotFound {
+        var add = secretQuery(name)
+        add[kSecValueData as String] = data
+        add[kSecAttrLabel as String] = "Roamies (\(name))"
+        st = SecItemAdd(add as CFDictionary, nil)
+    }
+    guard st == errSecSuccess else { fail("keychain save failed (\(st))") }
+    out(["ok": true])
+
+case "secret-delete":
+    let st = SecItemDelete(secretQuery(secretName(1)) as CFDictionary)
+    guard st == errSecSuccess || st == errSecItemNotFound else { fail("keychain delete failed (\(st))") }
+    out(["ok": true])
+
+case "screencheck":
+    // Screen Recording can read as allowed and still not work (say, before a relaunch), so take one real screenshot.
+    guard CGPreflightScreenCaptureAccess() else { out(["ok": true, "seen": false]) }
+    let file = NSTemporaryDirectory() + "roamies-screencheck-\(me).jpg"
+    let code = run("/usr/sbin/screencapture", ["-x", "-t", "jpg", file])
+    let size = ((try? FileManager.default.attributesOfItem(atPath: file))?[.size] as? Int) ?? 0
+    try? FileManager.default.removeItem(atPath: file)
+    out(["ok": true, "seen": code == 0 && size > 0])
 
 default:
     fail("unknown command \(cmd)")
