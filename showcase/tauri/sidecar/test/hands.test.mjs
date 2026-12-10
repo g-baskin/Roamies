@@ -255,6 +255,37 @@ assert.match(opened, /no app called "NoSuchAppRoamiesTest"/, 'treated as a link 
   assert.equal(await gone(), '', 'a change after a missed first read still clears it');
   fs.rmSync(path.join(dir, 'front.json'));
 }
+// Regression (root cause of the drawing fixes): every way a drawing ends goes through one reset, so none leaves its
+// window watch behind. Esc, the app clearing it, Stop and closing its last card each used to clear only some of it,
+// leaving the click watch on and the window anchored.
+{
+  if (fs.existsSync(path.join(dir, 'front.json'))) fs.rmSync(path.join(dir, 'front.json'));
+  const watching = [];
+  const made = createTools({
+    allowActions: () => true, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test', speak: () => true,
+    watchClicks: (on) => watching.push(on),
+    ui: (m) => { if (m.e?.type === 'draw') setImmediate(() => made.ink.started(m.e.id, m.e.seg)); },
+  });
+  const draw = made.tools.find((t) => t.name === 'draw');
+  const card = async () => { made.nextTurn(); await draw.execute({ beats: [{ say: 'Sales.', marks: [{ kind: 'note', text: 'sales' }, { kind: 'ring', at: { text: 'Buy' } }] }] }, { toolCallId: `e${Math.random()}` }); };
+  const ends = {
+    'Esc': () => made.ink.cleared(),
+    'the app clearing it': () => made.ink.clear(),
+    'Stop cancelling the request': () => made.ink.stop(true),
+    'closing its last card after the marks went': () => { made.ink.endRequest(); made.nextTurn(); made.ink.endRequest(); made.ink.stop(); for (const p of made.ink.describe().match(/p\d+/g) ?? []) made.ink.closed(p); },
+  };
+  for (const [how, end] of Object.entries(ends)) {
+    await card();
+    assert.equal(watching.at(-1), true, `${how}: clicks are watched while it's on screen`);
+    end();
+    assert.equal(made.ink.describe(), '', `${how}: nothing is left`);
+    assert.equal(watching.at(-1), false, `${how}: the click watch stops at once`);
+    made.ink.userClick({ x: 300, y: 200, role: 'AXLink', app: 'TextEdit', acts: true });
+    assert.equal(watching.at(-1), false, `${how}: no window is still anchored`);
+  }
+  console.log('drawing end tests: passed');
+}
+
 fs.rmSync(dir, { recursive: true, force: true });
 console.log('hands tests: passed');
 
