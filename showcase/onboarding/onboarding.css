@@ -88,14 +88,15 @@ body {
 
 /* Invisible strip along the top (where a title bar would be) that moves the window. */
 .drag { position: fixed; inset: 0 0 auto 0; height: 34px; z-index: 20; cursor: default; }
-.shell { display: grid; grid-template-columns: 300px 1fr; height: 100vh; }
+/* The row is the window's height, so a long step scrolls inside itself instead of being cut off. */
+.shell { display: grid; grid-template-columns: 300px 1fr; grid-template-rows: minmax(0, 1fr); height: 100vh; }
 .stage { position: relative; }
 /* The pad the Sidekick stands on, like the installer's. */
 .pad {
   position: absolute; left: 70px; top: 368px; width: 160px; height: 34px;
   border: 2px dashed rgba(120, 255, 226, 0.26); border-radius: 50%;
 }
-.panel { display: flex; flex-direction: column; padding: 46px 40px 22px 10px; min-width: 0; }
+.panel { display: flex; flex-direction: column; padding: 46px 30px 22px 10px; min-width: 0; }
 
 /* ---------- progress: the LED bar is the only step indicator ---------- */
 .top { display: flex; align-items: center; margin-bottom: 22px; }
@@ -105,8 +106,22 @@ body {
 .progress li[aria-current="step"] { background: var(--accent); box-shadow: 0 0 8px rgba(120, 255, 226, 0.75); }
 
 /* ---------- steps ---------- */
-.step { flex: 1; min-height: 0; overflow-y: auto; animation: step-in .32s var(--ease); }
-@keyframes step-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+/* The right padding keeps the scrollbar, when there is one, clear of the text. */
+.step { flex: 1; min-height: 0; overflow-y: auto; padding-inline-end: 10px; animation: step-in .32s var(--ease); }
+
+/* ---------- scrollbars: a thin LED bar, square, in its own lane, never over the text ---------- */
+:root { --sb: 8px; }
+::-webkit-scrollbar { width: var(--sb); height: var(--sb); background: transparent; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+/* The lit part is 4px, inset 2px from the frame on one side and the content on the other. */
+::-webkit-scrollbar-thumb { background: var(--line-hi); background-clip: content-box; border: 2px solid transparent; border-radius: 0; min-height: 28px; }
+::-webkit-scrollbar-thumb:hover { background-color: var(--line-hot); }
+::-webkit-scrollbar-thumb:active { background-color: var(--accent); }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: var(--line-hi) transparent; }
+}
+/* Fades in where it'll stay: no slide, so nothing on the step moves as it opens. */
+@keyframes step-in { from { opacity: 0; } to { opacity: 1; } }
 h1 {
   margin: 0 0 10px; font: 900 32px/1.05 var(--display); letter-spacing: 0.01em; color: var(--ink);
   text-shadow: 0 0 14px rgba(120, 255, 226, 0.35);
@@ -115,7 +130,8 @@ h1 {
 h1:focus, h1:focus-visible { outline: none; }
 h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var(--ink); }
 .lead { margin: 0 0 18px; max-width: 36em; color: var(--ink-2); }
-.error { margin: 10px 0 0; font-size: 12px; color: var(--danger); }
+.error { margin: 10px 0 0; font-size: 12px; line-height: 1.4; color: var(--danger); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.error[hidden] { display: none; }
 .glyph { color: var(--accent); filter: drop-shadow(0 0 4px rgba(120, 255, 226, 0.7)); }
 .trayicon { display: inline-block; width: 15px; height: 15px; vertical-align: -2px; }
 .cap .trayicon { width: 14px; height: 14px; vertical-align: 0; }
@@ -159,7 +175,12 @@ h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var
 .waiting { font: 600 11px/1.2 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); }
 .row .btn { padding: 7px 12px; white-space: nowrap; }
 .pair { display: inline-flex; gap: 6px; }
-.row p.bad { color: var(--danger); white-space: normal; }
+/* Errors stay on one line like every other row, so a row never grows; the full text is in the tooltip. */
+.row p.bad { color: var(--danger); }
+/* What I can do: the button sits on the lead's line, so all six rows fit without scrolling. */
+.demo-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
+.demo-head .lead { margin: 0; }
+.demo-head .btn { flex: none; }
 /* Download progress: the step bar's LED segments, smaller. */
 .dl-wrap { display: inline-flex; align-items: center; gap: 10px; }
 .dl { display: inline-flex; gap: 2px; }
@@ -177,8 +198,15 @@ h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var
 .switch[aria-checked="true"]::after { transform: translateX(20px); background: var(--accent); box-shadow: 0 0 8px rgba(120, 255, 226, 0.8); }
 
 /* ---------- providers ---------- */
-.connected { display: flex; align-items: center; gap: 10px; margin: -6px 0 14px; font-weight: 700; color: var(--accent); }
 .providers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+/* The two sign-ins and the two reply choices: two wide cards a row, room for "Downloading Claude Code… 40%". */
+.providers.two { grid-template-columns: repeat(2, 1fr); }
+/* Fourteen kinds of API key: smaller cards, three a row. */
+.providers.keys { gap: 6px; margin-bottom: 10px; }
+.providers.keys .prov { align-items: center; padding: 8px 10px; font-size: 13px; white-space: nowrap; }
+.providers.keys .prov .led { margin-top: 0; }
+.providers.keys .prov[aria-pressed="true"] { color: var(--accent); }
+.providers[hidden] { display: none; }
 .prov {
   appearance: none; display: grid; grid-template-columns: 1fr auto; align-items: start; gap: 2px 8px;
   text-align: left; cursor: pointer; padding: 10px 12px; border: 0; color: var(--ink);
@@ -193,23 +221,27 @@ h2 { margin: 0; font: 700 13px/1.35 var(--mono); font-stretch: 87.5%; color: var
 .prov.busy { --bc: var(--accent); opacity: 1; }
 .prov.on { --bc: var(--accent); --fill: #0a2a28; }
 .prov.on small { color: var(--accent); }
+/* Picked (an API-key provider whose field is open, or a reply choice): a lit frame on the plain fill. */
+.prov[aria-pressed="true"], .prov[aria-checked="true"] { --bc: var(--accent); }
+.prov[aria-checked="true"] small { color: var(--accent); }
 
 .inline { margin: 4px 0 8px; }
 .inline label { display: block; margin-bottom: 6px; font-size: 12px; color: var(--ink-2); }
+/* A field's label with its "Get a key" link at the far end, on one baseline. */
+.label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+.label-row label { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.label-row .link { flex: none; padding: 0; }
+.link[hidden] { display: none; }
+#fish-change { margin: -6px 0 10px; }
+.note { margin: 8px 0 0; font-size: 11px; line-height: 1.4; color: var(--ink-3); }
 .field-row { display: flex; gap: 8px; }
 .field { display: flex; flex: 1; min-width: 0; --bc: var(--line-hi); --fill: #061719; }
-.field.select { flex: 0 0 160px; }
-input, select {
+input {
   min-width: 0; flex: 1; padding: 9px 12px; border: 0; background: transparent; color: var(--ink);
   font: 500 13px/1.25 var(--mono); font-stretch: 87.5%; user-select: text;
 }
 input::placeholder { color: var(--ink-3); }
-select {
-  appearance: none; padding-inline-end: 30px;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h2v2H0zM2 2h2v2H2zM4 4h2v2H4zM6 2h2v2H6zM8 0h2v2H8z' fill='%23b4d8d1'/%3E%3C/svg%3E") no-repeat right 12px center;
-}
-select option { background: var(--panel); color: var(--ink); }
-input:focus-visible, select:focus-visible { outline: none; }
+input:focus-visible { outline: none; }
 
 /* ---------- shortcuts ---------- */
 .keyrow { padding: 13px 16px; margin-bottom: 9px; }
@@ -234,6 +266,8 @@ input:focus-visible, select:focus-visible { outline: none; }
 .meter i { width: 3px; background: var(--accent); }
 .heard { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .kline { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+/* Five looks don't fit beside the label: they go under it. */
+.kline.stack { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .kline + .kline { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
 .kline p { margin: 1px 0 0; font-size: 11px; line-height: 1.4; color: var(--ink-3); }
 .summon { display: flex; align-items: center; gap: 12px; }
@@ -265,6 +299,37 @@ input:focus-visible, select:focus-visible { outline: none; }
 .recap dt { white-space: nowrap; }
 .recap dd { margin: 0; color: var(--ink-2); }
 
+/* ---------- get to know you ---------- */
+.count { margin: 0 0 8px; min-height: 14px; font: 700 11px/1.25 var(--mono); font-stretch: 87.5%; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); }
+#step-chat h1 { font-size: 24px; line-height: 1.15; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.chat-lead { min-height: 1.55em; margin-bottom: 14px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+.chat-lead[hidden] { display: none; }
+/* "Thinking" stands in for the reaction until its first words arrive: the same height, so nothing moves. */
+.chat-busy { display: flex; align-items: center; gap: 8px; min-height: 1.55em; margin: 0 0 14px; }
+/* The answer box sits at the bottom of the step, so a reaction that grows line by line above it never moves it. */
+#step-chat:not([hidden]) { display: flex; flex-direction: column; }
+.chat-form { margin-top: auto; padding-top: 4px; }
+/* A turn's words: each comes in white and settles to the text colour, like the speech bubble's letters. */
+.chat-w.in { animation: word-in 240ms steps(4, end) both; }
+@keyframes word-in { 0% { opacity: 0; } 25% { opacity: 0.55; color: #ffffff; } 60% { opacity: 1; color: #ffffff; } 100% { opacity: 1; } }
+/* Last turn's question, waiting for the new one: it stays (no flash of an empty heading), dimmed. */
+#chat-q.stale { opacity: 0.35; transition: opacity 160ms steps(3, end); }
+@media (prefers-reduced-motion: reduce) { .chat-w.in { animation: none; } #chat-q.stale { transition: none; } }
+.chat-hint { margin: 8px 0 0; font-size: 11px; line-height: 1.45; color: var(--ink-3); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.chat-hint { min-height: calc(2 * 1.45em); }
+.chat-hint.empty { visibility: hidden; }
+.chat-hint[hidden], .chat-talk[hidden], .chat-facts[hidden], .waiting[hidden] { display: none; }
+.chat-talk { display: flex; align-items: center; gap: 6px; min-height: 26px; margin: 10px 0 0; font-size: 12px; line-height: 1.3; color: var(--ink-2); white-space: nowrap; }
+.chat-talk .cap { min-width: 22px; height: 22px; padding: 0 5px 2px; font-size: 11px; }
+.chat-talk.on { color: var(--accent); }
+.chat-talk .meter { margin-left: 4px; }
+.chat-facts h2 { margin: 2px 0 8px; }
+#chat-facts-list { grid-template-columns: minmax(0, 1fr); }
+.fact-row { min-height: 0; min-width: 0; }
+.fact-row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
+.fact { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink); font-size: 12px; line-height: 1.35; }
+.fact-row .link { flex: none; }
+
 /* ---------- footer ---------- */
 .nav { display: flex; align-items: center; gap: 14px; padding-top: 16px; }
 .spacer { flex: 1; }
@@ -290,7 +355,27 @@ input:focus-visible, select:focus-visible { outline: none; }
 .quip.on + .quip-tail { opacity: 1; }
 .quip:empty, .quip:empty + .quip-tail { display: none; }
 
+/* ---------- drawing demo (shortcuts step, Mac) ----------
+   The real pen (voice/ink.swift): teal, a dark rim, a soft glow, dimmer until the loop snaps shut. */
+.pen-demo { position: fixed; left: 0; top: 0; z-index: 5; pointer-events: none; }
+.pen-demo[hidden] { display: none; }
+.pen-demo svg { position: absolute; left: 0; top: 0; overflow: visible; }
+.pen-demo .rim, .pen-demo .ink { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.pen-demo .rim { stroke: rgba(3, 39, 34, 0.6); stroke-width: 8.5; }
+.pen-demo .ink { stroke: var(--accent); stroke-width: 5.5; filter: drop-shadow(0 0 4px rgba(120, 255, 226, 0.75)); }
+.pen-demo .stroke { opacity: 0.55; }
+.pen-demo .stroke.snapped { opacity: 1; }
+.pen-demo .stroke.snapped .ink { animation: pen-snap .32s var(--ease); }
+@keyframes pen-snap { 50% { filter: drop-shadow(0 0 12px rgb(120, 255, 226)); } }
+.pen-demo .arrow { fill: #ffffff; stroke: #000000; stroke-width: 1.1; stroke-linejoin: round; }
+/* The talk keys, held down while the cursor moves: they ride along beside it. */
+.pen-keys { position: absolute; left: 0; top: 0; display: inline-flex; gap: 3px; }
+.pen-keys .cap { --bc: var(--line-hot); --fill: #0c2a2c; min-width: 24px; height: 24px; padding: 0 5px 2px; font-size: 12px; transition: transform .08s steps(2); }
+/* Held down: the thick bottom edge goes (the key sinks) and it lights up, like the real keys while drawing. */
+.pen-keys.down .cap { --bc: var(--accent); --fill: #0e3a36; --bw: 2px; transform: translateY(2px); color: var(--accent); filter: drop-shadow(0 0 5px rgba(120, 255, 226, 0.55)); }
+
 @media (prefers-reduced-motion: reduce) {
+  .pen-demo .stroke.snapped .ink { animation: none; }
   .step, .mb-me, .summon.recording .caps, .led.busy { animation: none; }
-  .px, .px::before, .link, .switch::after, .quip, .quip-tail, .progress li, .dl i { transition: none; }
+  .px, .px::before, .link, .switch::after, .quip, .quip-tail, .progress li, .dl i, .pen-keys .cap { transition: none; }
 }

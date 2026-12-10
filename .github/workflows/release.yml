@@ -1,6 +1,7 @@
 # Release: tag a version (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or run it by hand.
 # Builds a signed + notarized macOS DMG (Apple silicon and Intel) and a Windows installer, then attaches
-# them to a draft GitHub release for you to review and publish. CI (ci.yml) stays on Linux only.
+# them to a draft GitHub release for you to review and publish. CI (ci.yml) builds and tests on Linux,
+# macOS and Windows for every push and pull request, without signing.
 # Each build also uploads a signed update bundle; the manifest job writes latest.json, the feed the
 # in-app updater reads from the newest published release.
 name: Release
@@ -64,6 +65,7 @@ jobs:
           workspaces: |
             showcase/tauri/src-tauri -> target
             showcase/tauri/src-tauri/voice-win -> target
+            showcase/tauri/src-tauri/hands-win -> target
           key: ${{ matrix.target }}
 
       - name: Install the Tauri CLI
@@ -90,6 +92,34 @@ jobs:
           [ -n "$ID" ] || { echo "No Developer ID Application identity in the certificate"; exit 1; }
           echo "APPLE_SIGNING_IDENTITY=$ID" >> "$GITHUB_ENV"
 
+      # The Windows installer needs NSIS, which the bundler downloads from GitHub release links; those can time out
+      # (504) for hours while the API still works. Fetch the same files through the API into the bundler's tools folder
+      # (it skips its own download when they're there, hash-checked). If this fails, the bundler still tries itself.
+      # Versions and hashes are tauri-bundler 2.10's (src/bundle/windows/nsis/mod.rs).
+      - name: Prefetch NSIS for the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'tauri'; $tmp = Join-Path $env:RUNNER_TEMP 'nsis'
+          New-Item -ItemType Directory -Force $dir, $tmp | Out-Null
+          try {
+            gh release download nsis-3.13 -R tauri-apps/binary-releases -p nsis-3.13.zip -D $tmp --clobber
+            if ($LASTEXITCODE) { throw 'NSIS download failed' }
+            gh release download nsis_tauri_utils-v0.5.3 -R tauri-apps/nsis-tauri-utils -p nsis_tauri_utils.dll -D $tmp --clobber
+            if ($LASTEXITCODE) { throw 'nsis_tauri_utils download failed' }
+            if ((Get-FileHash (Join-Path $tmp 'nsis-3.13.zip') -Algorithm SHA1).Hash -ne 'DB14F8AF2EA346B786C6AE19343F61AAF5E09B8E') { throw 'NSIS hash mismatch' }
+            if ((Get-FileHash (Join-Path $tmp 'nsis_tauri_utils.dll') -Algorithm SHA1).Hash -ne '75197FEE3C6A814FE035788D1C34EAD39349B860') { throw 'nsis_tauri_utils hash mismatch' }
+            Remove-Item -Recurse -Force (Join-Path $dir 'NSIS'), (Join-Path $dir 'nsis-3.13') -ErrorAction SilentlyContinue
+            Expand-Archive (Join-Path $tmp 'nsis-3.13.zip') -DestinationPath $dir
+            Rename-Item (Join-Path $dir 'nsis-3.13') 'NSIS'
+            $add = Join-Path $dir 'NSIS/Plugins/x86-unicode/additional'
+            New-Item -ItemType Directory -Force $add | Out-Null
+            Copy-Item (Join-Path $tmp 'nsis_tauri_utils.dll') $add
+            Write-Host "NSIS ready in $dir"
+          } catch { Write-Host "Couldn't prefetch NSIS ($_); the bundler will download it itself." }
+
       # build.sh copies the web files, bundles the sidecar, then runs `cargo tauri build`. On macOS, Tauri
       # signs with APPLE_SIGNING_IDENTITY and notarizes with APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID.
       - name: Build, sign and notarize
@@ -105,6 +135,18 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: ./build.sh release --target ${{ matrix.target }}
 
+      # Tauri notarizes the app inside; the DMG around it is a download of its own that macOS checks too.
+      - name: Notarize the DMG
+        if: runner.os == 'macOS'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          DMG=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -1)
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --timeout 30m
+          xcrun stapler staple "$DMG"
+
       - name: Check the signature and notarization
         if: runner.os == 'macOS'
         run: |
@@ -114,6 +156,8 @@ jobs:
           spctl --assess --type execute --verbose "$APP"
           # The installer window layout lives in .DS_Store; without it the DMG opens as a plain folder.
           DMG=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -1)
+          xcrun stapler validate "$DMG"
+          spctl -a -t open --context context:primary-signature -v "$DMG"
           MNT=$(mktemp -d)
           hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG" >/dev/null
           ls -la "$MNT"
@@ -165,17 +209,21 @@ jobs:
           VER=$(node -p "require('./showcase/tauri/src-tauri/tauri.conf.json').version")
           TAG="${GITHUB_REF_NAME}"; [[ "$TAG" == v* ]] || TAG="v$VER"
           mkdir -p sigs && gh release download "$TAG" -p '*.sig' -D sigs
-          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG"
-          VER="$VER" URL="$URL" node -e '
-            const fs = require("fs"), { VER, URL } = process.env;
+          # Download links go through the API (the updater asks for the file itself): GitHub's public release links
+          # (github.com/…/releases/download/…) have timed out (504) for hours while the API kept working.
+          gh release view "$TAG" --json assets > assets.json
+          VER="$VER" node -e '
+            const fs = require("fs"), { VER } = process.env;
             const sig = (f) => fs.readFileSync("sigs/" + f, "utf8").trim();
+            const api = Object.fromEntries(JSON.parse(fs.readFileSync("assets.json", "utf8")).assets.map((a) => [a.name, a.apiUrl]));
+            const link = (f) => { if (!api[f]) throw new Error(`${f} is not on the release`); return api[f]; };
             const platforms = {
               "darwin-aarch64": `Roamies_${VER}_aarch64.app.tar.gz`,
               "darwin-x86_64": `Roamies_${VER}_x64.app.tar.gz`,
               "windows-x86_64": `Roamies_${VER}_x64-setup.exe`,
             };
             const out = { version: VER, notes: `Roamies ${VER}`, pub_date: new Date().toISOString(), platforms: {} };
-            for (const [k, f] of Object.entries(platforms)) out.platforms[k] = { signature: sig(f + ".sig"), url: `${URL}/${f}` };
+            for (const [k, f] of Object.entries(platforms)) out.platforms[k] = { signature: sig(f + ".sig"), url: link(f) };
             fs.writeFileSync("latest.json", JSON.stringify(out, null, 2));
           '
           cat latest.json

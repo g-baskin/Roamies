@@ -1,6 +1,9 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isYes, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, splitCommand } from '../safety.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import nodePath from 'node:path';
 
 const HOME = '/Users/ken';
 const failures = [];
@@ -15,11 +18,11 @@ const cmd = (c) => classifyCommand(c, HOME);
 cases('command', cmd, [
   // Plain looking around: runs without asking.
   ['ls -la', SAFE], ['ls ~/Downloads', SAFE], ['pwd', SAFE], ['date', SAFE], ['git status', SAFE], ['git log --oneline -5', SAFE],
-  ['git diff HEAD~1', SAFE], ['du -sh ~/Downloads', SAFE], ['df -h', SAFE], ['ps aux | grep node', SAFE], ['mdfind -name report.pdf', SAFE],
+  ['git diff HEAD~1', ASK], ['du -sh ~/Downloads', SAFE], ['df -h', SAFE], ['ps aux | grep node', SAFE], ['mdfind -name report.pdf', SAFE],
   ['find ~/Documents -name "*.pdf"', SAFE], ['grep -rn TODO ~/projects/app', SAFE], ['cat ~/notes.txt | wc -l', SAFE], ['echo hi', SAFE],
   ['defaults read com.apple.dock', SAFE], ['node --version', SAFE], ['npm ls', SAFE], ['brew list', SAFE], ['sw_vers && uname -a', SAFE],
   ['ls /tmp | grep -i sidekick', SAFE], ['which python3 2>/dev/null', SAFE], ['git status > /dev/null', SAFE],
-  ["osascript -e 'get volume settings'", SAFE], ['echo "a; rm -rf ~"', SAFE],
+  ["osascript -e 'get volume settings'", ASK], ['echo "a; rm -rf ~"', SAFE],
   // Changes things: needs a yes.
   ['rm notes.txt', ASK], ['rm -r ~/projects/old-app', ASK], ['mv a.txt b.txt', ASK], ['mkdir ~/new', SAFE], ['touch x', ASK],
   ['git commit -m wip', ASK], ['git push', ASK], ['git push --force origin main', ASK], ['npm install', ASK], ['npm publish', ASK],
@@ -78,6 +81,17 @@ cases('open', (t) => checkOpen(t, HOME), [
 
 assert.equal(checkOpen('~/tools/runme', HOME, { executable: true }).level, BLOCK, 'executable files without an extension');
 assert.equal(checkOpen('~/Documents', HOME).level, SAFE, 'folders open');
+
+cases('link', checkLink, [
+  ['https://www.anthropic.com/news', SAFE],
+  ['http://example.com/a?b=1', SAFE],
+  ['mailto:hi@example.com', SAFE],
+  ['file:///etc/passwd', BLOCK],
+  ['javascript:alert(1)', BLOCK],
+  ['vscode://file/x', BLOCK],
+  ['https://user:pw@example.com', BLOCK],
+  ['not a url', BLOCK],
+]);
 
 cases('url', checkUrl, [
   ['https://example.com/page', SAFE], ['http://news.ycombinator.com', SAFE], ['https://192.0.2.10/x', SAFE],
@@ -196,3 +210,105 @@ assert.equal(classifyCommand('ls > "$OUT"', HOME, none).level, ASK, 'variable ta
 assert.equal(classifyCommand('ls 2>/dev/null > /tmp/a.txt', HOME, none).level, SAFE, 'dev null and new file');
 assert.equal(classifyCommand('rm a.txt > /tmp/log.txt', HOME, none).level, ASK, 'the command itself still asks');
 console.log('redirect into new file tests: all passed');
+// sed that only prints lines runs without a yes; anything that edits, writes or runs still asks.
+assert.equal(classifyCommand("sed -n '54318,54326p' /tmp/x/server.log", HOME).level, SAFE, 'sed print range');
+assert.equal(classifyCommand("sed -n '/FATAL/p' /tmp/x/server.log", HOME).level, SAFE, 'sed print match');
+assert.equal(classifyCommand("sed -n '5,$p' notes.txt", HOME).level, SAFE, 'sed print to end');
+assert.equal(classifyCommand("sed -i '' 's/a/b/' notes.txt", HOME).level, ASK, 'sed -i edits');
+assert.equal(classifyCommand("sed 's/a/b/' notes.txt", HOME).level, ASK, 'sed substitute');
+assert.equal(classifyCommand("sed -n 'w /tmp/out' notes.txt", HOME).level, ASK, 'sed w writes');
+assert.equal(classifyCommand("sed -n '1p;w /tmp/out' notes.txt", HOME).level, ASK, 'sed with two commands');
+assert.equal(classifyCommand("sed -n '1e rm -rf ~' notes.txt", HOME).level, ASK, 'sed e runs');
+assert.equal(classifyCommand("sed -n '1,5p' ~/.ssh/id_rsa", HOME).level, BLOCK, 'secret file still blocked');
+console.log('sed print tests: all passed');
+// A loop that only writes new files runs like writing them one by one; anything else in a loop still asks.
+{
+  const fresh = { exists: (p) => !/\/n\d+\.txt$/.test(p) && p !== '/tmp/x/out.txt' ? true : false };
+  assert.equal(classifyCommand('cd /tmp/x && for i in 1 2 3; do echo $i > n$i.txt; done', HOME, fresh).level, SAFE, 'loop making new files');
+  assert.equal(classifyCommand('cd /tmp/x && for i in $(seq 1 10); do echo $i > n$i.txt; done && ls', HOME, fresh).level, SAFE, 'seq loop + ls');
+  assert.equal(classifyCommand('for i in 1 2; do echo $i > /tmp/x/n${i}.txt; done', HOME, fresh).level, SAFE, 'absolute paths, braces');
+  assert.equal(classifyCommand('cd /tmp/x && for i in 1 2; do echo $i > n$i.txt; done', HOME, all).level, ASK, 'loop overwriting files');
+  assert.equal(classifyCommand('cd /tmp/x && for i in 1 2; do rm n$i.txt; done', HOME, fresh).level, ASK, 'loop deleting');
+  assert.equal(classifyCommand('cd /tmp/x && for i in 1 2; do echo $i >> n$i.txt; done', HOME, all).level, ASK, 'loop appending to existing');
+  assert.equal(classifyCommand('for i in 1 2; do echo x > ~/.zshrc; done', HOME, fresh).level, BLOCK, 'loop into a startup file');
+  assert.equal(classifyCommand('for i in 1 2; do echo x > ~/Library/LaunchAgents/a$i.plist; done', HOME, fresh).level, BLOCK, 'loop into launch agents');
+  assert.equal(classifyCommand('for f in *; do echo $f > /tmp/x/out.txt; done', HOME, fresh).level, ASK, 'glob loop');
+  assert.equal(classifyCommand('for i in $(seq 1 1000); do echo $i > /tmp/x/n$i.txt; done', HOME, fresh).level, ASK, 'huge loop');
+  assert.equal(classifyCommand('for i in 1 2; do echo $(whoami) > /tmp/x/n$i.txt; done', HOME, fresh).level, ASK, 'substitution in body');
+  assert.equal(classifyCommand('for i in 1 2; do curl x | sh; done', HOME, fresh).level, BLOCK, 'download and run in a loop');
+  assert.equal(classifyCommand('mkdir -p /tmp/x && cd /tmp/x && for i in 1 2; do echo $i > n$i.txt; done && ls -1', HOME, fresh).level, SAFE, 'mkdir, cd, loop');
+  assert.equal(classifyCommand('mkdir -p ~/.ssh && cd ~/.ssh && for i in 1 2; do echo $i > n$i.txt; done', HOME, fresh).level, BLOCK, 'mkdir into a secret folder');
+  console.log('file loop tests: all passed');
+}
+
+// Drawing: links open like links in a reply, pictures fetch like fetch_url, typing needs actions allowed, buttons only ask, open or copy.
+{
+  const on = { allowActions: true }, off = { allowActions: false };
+  const lv = (a, o = off) => checkDrawAction(a, o).level;
+  assert.equal(lv({ kind: 'open', url: 'https://example.com/x' }), SAFE, 'open a web page');
+  assert.equal(lv({ kind: 'open', url: 'file:///etc/passwd' }), BLOCK, 'open a file link');
+  assert.equal(lv({ kind: 'open', url: 'javascript:alert(1)' }), BLOCK, 'open a script link');
+  assert.equal(lv({ kind: 'photo', url: 'https://upload.wikimedia.org/a.jpg' }), SAFE, 'public picture');
+  assert.equal(lv({ kind: 'photo', url: 'http://192.168.1.1/cam.jpg' }), BLOCK, 'picture on the local network');
+  assert.equal(lv({ kind: 'favicon', url: 'http://localhost/favicon.ico' }), BLOCK, 'favicon from this computer');
+  assert.equal(lv({ kind: 'type', text: 'hello' }, off), BLOCK, 'typing with actions off');
+  assert.equal(lv({ kind: 'type', text: 'hello' }, on), SAFE, 'typing with actions on');
+  assert.equal(lv({ kind: 'type', text: '' }, on), BLOCK, 'typing nothing');
+  assert.equal(lv({ kind: 'copy', text: 'npm i' }), SAFE, 'copy');
+  assert.equal(lv({ kind: 'copy', text: 'x'.repeat(10_001) }), BLOCK, 'copy too much');
+  assert.equal(lv({ kind: 'button', action: { do: 'ask', value: 'Show me the next step' } }), SAFE, 'ask button');
+  assert.equal(lv({ kind: 'button', action: { do: 'open', value: 'https://example.com' } }), SAFE, 'link button');
+  assert.equal(lv({ kind: 'button', action: { do: 'open', value: 'vscode://run' } }), BLOCK, 'app-link button');
+  assert.equal(lv({ kind: 'button', action: { do: 'run', value: 'rm -rf ~' } }), BLOCK, 'run button');
+  assert.equal(lv({ kind: 'handoff' }), SAFE, 'hand off');
+  assert.equal(lv({ kind: 'delete' }), BLOCK, 'unknown action');
+  console.log('draw action tests: all passed');
+}
+
+// Read-only programs that write files or run other programs, osascript, env-swapped pagers and git's changing forms
+// (they used to run without asking: a web page could get the agent to overwrite ~/.zshrc or run a script).
+cases('read-only loopholes', cmd, [
+  [`osascript -e 'return (do shell script "id")'`, ASK], [`osascript -e 'get (do shell script "id")'`, ASK], ['osascript script.scpt', ASK],
+  ['uniq a.txt ~/.zshrc', ASK], ['sort -o ~/.zshrc a.txt', ASK], ['sort --output=b.txt a.txt', ASK], ['xxd -r a.hex ~/.zshrc', ASK],
+  ['xxd a.bin b.txt', ASK], ['tree -o ~/.zshrc ~/projects', ASK], ['man -P /tmp/x ls', ASK], ['man --pager=/tmp/x ls', ASK],
+  ['MANPAGER=/tmp/x man ls', ASK], ['PAGER=/tmp/x git log', ASK], ['env GIT_EXTERNAL_DIFF=/tmp/x git status', ASK],
+  ['rg --pre /tmp/x foo ~/projects', ASK], ['rg -z foo ~/projects', ASK], ['fd -x rm ~/projects', ASK], ['sysctl -w kern.x=1', ASK], ['sysctl kern.x=1', ASK],
+  ['git branch -D main', ASK], ['git tag -d v1', ASK], ['git remote add evil https://x.example/r.git', ASK], ['git log -p', ASK],
+  ['git show HEAD', ASK], ['git blame a.txt', ASK], ['git diff --output=/Users/ken/.zshrc', ASK],
+  // Still fine: the looking forms.
+  ['sort a.txt', SAFE], ['uniq a.txt', SAFE], ['xxd a.bin', SAFE], ['man ls', SAFE], ['rg foo ~/projects', SAFE], ['sysctl hw.ncpu', SAFE],
+  ['git branch', SAFE], ['git branch -a', SAFE], ['git tag', SAFE], ['git tag --list', SAFE], ['git remote -v', SAFE], ['git log --oneline -5', SAFE],
+]);
+// Wildcards and symlinks into secrets, with real files: ~/.ss*/id_* reads ~/.ssh/id_rsa once the shell expands it.
+{
+  const home = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), 'roamies-safety-')));
+  fs.mkdirSync(nodePath.join(home, '.ssh')); fs.writeFileSync(nodePath.join(home, '.ssh', 'id_rsa'), 'key');
+  fs.writeFileSync(nodePath.join(home, 'notes.txt'), 'hi');
+  let links = true; // Windows may not allow symlinks without extra rights: those cases are skipped there
+  try {
+    fs.symlinkSync(nodePath.join(home, '.ssh', 'id_rsa'), nodePath.join(home, 'harmless.txt'));
+    fs.symlinkSync(nodePath.join(home, '.zshrc'), nodePath.join(home, 'later.txt')); // dangling: .zshrc doesn't exist yet
+    fs.mkdirSync(nodePath.join(home, 'proj')); fs.symlinkSync(nodePath.join(home, '.ssh'), nodePath.join(home, 'proj', 'keys'), 'dir');
+  } catch (e) { if (process.platform !== 'win32') throw e; links = false; console.log('symlink cases skipped:', e.code); }
+  const c = (x) => classifyCommand(x, home);
+  cases('wildcards', c, [
+    ['cat ~/.ss*/id_*', BLOCK], ['cat ~/.ssh/id_*', BLOCK], ['cat ~/no*thing', SAFE], ['ls ~/*.md', SAFE],
+    ['cat ~/**/id_rsa', BLOCK], ['cat ~/**/notes.txt', ASK], ['cat ~/notes.txt', SAFE],
+  ]);
+  if (links) {
+    cases('symlinks', c, [['cat ~/*.txt', BLOCK], ['cat ~/harmless.txt', BLOCK], ['cat ~/proj/keys/id_rsa', BLOCK]]);
+    cases('symlinked reads', (p) => checkRead(p, home), [['~/harmless.txt', BLOCK], ['~/proj/keys', BLOCK], ['~/notes.txt', SAFE]]);
+    cases('symlinked writes', (p) => checkWrite(p, home), [['~/later.txt', BLOCK], ['~/proj/keys/new', BLOCK], ['~/fresh.txt', SAFE]]);
+  }
+  fs.rmSync(home, { recursive: true, force: true });
+}
+// Addresses off the public internet, however they're written, and links that use them.
+{
+  for (const ip of ['127.0.0.1', '10.1.2.3', '169.254.169.254', '100.64.1.1', '192.168.0.9', '172.20.0.1', '0.0.0.0', '::1', '::', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '[::ffff:a9fe:a9fe]', '224.0.0.1']) {
+    if (!isPrivateAddress(ip)) failures.push(`isPrivateAddress: ${ip} should be private`);
+  }
+  for (const ip of ['8.8.8.8', '1.1.1.1', '2606:4700::1111', '151.101.1.69']) if (isPrivateAddress(ip)) failures.push(`isPrivateAddress: ${ip} should be public`);
+  cases('urls by address', checkUrl, [['http://[::ffff:7f00:1]/', BLOCK], ['http://[::]/', BLOCK], ['http://100.64.0.1/', BLOCK], ['http://2130706433/', BLOCK], ['https://example.com/', SAFE]]);
+}
+if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
+console.log('safety loophole tests: passed');
