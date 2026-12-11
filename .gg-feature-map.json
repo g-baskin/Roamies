@@ -9,8 +9,8 @@
         "showcase/roamies/core.js",
         "showcase/roamies/10-dither.js",
         "showcase/roamies/12-sidekick.js",
-        "showcase/tauri/src-tauri/voice/buddy.swift",
-        "showcase/roamies/agent-motion.js"
+        "showcase/roamies/agent-motion.js",
+        "showcase/tauri/src-tauri/voice/buddy.swift"
       ],
       "links": [
         "looks",
@@ -87,8 +87,8 @@
       "say": "Puts a click-through, always-on-top layer on every monitor and keeps your own screenshots clean.",
       "files": [
         "showcase/desktop.html",
-        "showcase/tauri/src-tauri/src/snapshot.rs",
-        "showcase/tauri/src-tauri/src/overlays.rs"
+        "showcase/tauri/src-tauri/src/overlays.rs",
+        "showcase/tauri/src-tauri/src/snapshot.rs"
       ],
       "links": [
         "sidekick-body"
@@ -109,7 +109,8 @@
       ],
       "links": [
         "chat-brain",
-        "point-and-ask"
+        "point-and-ask",
+        "area-snap"
       ]
     },
     {
@@ -160,6 +161,20 @@
       ]
     },
     {
+      "id": "area-snap",
+      "name": "Ask About an Area",
+      "area": "Talk & Listen",
+      "say": "A shortcut lets you drag over part of the screen, then ask about it by voice or typing.",
+      "files": [
+        "showcase/tauri/src-tauri/hands-win/src/select.rs"
+      ],
+      "links": [
+        "push-to-talk",
+        "see-screen",
+        "chat-brain"
+      ]
+    },
+    {
       "id": "chat-brain",
       "name": "Ask the Sidekick",
       "area": "Agent & Tools",
@@ -192,14 +207,17 @@
       "id": "see-screen",
       "name": "Screen Capture",
       "area": "Agent & Tools",
-      "say": "Takes screenshots of your screen or a window so the Sidekick can see what you see.",
+      "say": "Takes screenshots of your screen or a window, and reads the text on it, so the Sidekick can see what you see.",
       "files": [
         "showcase/tauri/src-tauri/shared/shot.swift",
-        "showcase/tauri/sidecar/pointing.mjs"
+        "showcase/tauri/sidecar/pointing.mjs",
+        "showcase/tauri/src-tauri/hands-win/src/capture.rs",
+        "showcase/tauri/src-tauri/hands-win/src/ocr.rs"
       ],
       "links": [
         "app-control",
-        "screen-drawing"
+        "screen-drawing",
+        "area-snap"
       ]
     },
     {
@@ -209,11 +227,16 @@
       "say": "Reads another app's controls and types, presses keys or clicks in it for you.",
       "files": [
         "showcase/tauri/src-tauri/hands/main.swift",
-        "showcase/tauri/src-tauri/hands-win/"
+        "showcase/tauri/src-tauri/hands-win/src/main.rs",
+        "showcase/tauri/src-tauri/hands-win/src/act.rs",
+        "showcase/tauri/src-tauri/hands-win/src/uia.rs",
+        "showcase/tauri/src-tauri/hands-win/src/win.rs",
+        "showcase/tauri/src-tauri/hands-win/src/logic.rs"
       ],
       "links": [
         "see-screen",
-        "safety"
+        "safety",
+        "area-snap"
       ]
     },
     {
@@ -246,7 +269,7 @@
       "id": "memory",
       "name": "Memory and Reminders",
       "area": "Agent & Tools",
-      "say": "Keeps your conversations, learns lasting facts about you and tracks things you committed to.",
+      "say": "Keeps your conversations, learns lasting facts about you, and tracks what you committed to with a reminders list and nudges when they're due.",
       "files": [
         "showcase/tauri/sidecar/store.mjs",
         "showcase/tauri/sidecar/brain.mjs"
@@ -260,7 +283,7 @@
       "id": "onboarding",
       "name": "Setup Guide",
       "area": "Setup & Settings",
-      "say": "Walks you through permissions, connecting an AI, voice and shortcuts on first run.",
+      "say": "Walks you through permissions, connecting an AI, voice and shortcuts on first run, and checks each permission really works.",
       "files": [
         "showcase/onboarding/",
         "showcase/tauri/src-tauri/src/onboarding.rs",
@@ -276,13 +299,14 @@
       "id": "intro-chat",
       "name": "Get-to-know-you Chat",
       "area": "Setup & Settings",
-      "say": "A short chat after setup where the Sidekick asks about you and remembers it.",
+      "say": "A short chat after setup where the Sidekick asks about you and remembers it, then a drawn tour of what it can do.",
       "files": [
         "showcase/tauri/sidecar/intro.mjs"
       ],
       "links": [
         "onboarding",
-        "memory"
+        "memory",
+        "screen-drawing"
       ]
     },
     {
@@ -330,14 +354,14 @@
     },
     {
       "id": "updates",
-      "name": "App Updates",
+      "name": "Updates and Login",
       "area": "Setup & Settings",
-      "say": "Checks for new signed releases and installs them from inside the app.",
+      "say": "Checks for new signed releases, installs them from inside the app, and can open Roamies at login.",
       "files": [
+        "showcase/tauri/src-tauri/src/system.rs",
         "showcase/tauri/src-tauri/tauri.conf.json",
         ".github/workflows/update-feed.yml",
-        ".github/workflows/release.yml",
-        "showcase/tauri/src-tauri/src/system.rs"
+        ".github/workflows/release.yml"
       ],
       "links": [
         "settings-panel"
@@ -350,10 +374,14 @@
     "showcase/roamies/host.js"
   ],
   "ignore": [
-    "showcase/tauri/src-tauri/target/",
+    ".cursor/",
+    ".gg/",
+    "docs/art/",
     "showcase/tauri/dist/",
+    "showcase/tauri/sidecar/dist/",
     "showcase/tauri/sidecar/node_modules/",
     "showcase/tauri/sidecar/test/",
-    "docs/art/"
+    "showcase/tauri/src-tauri/binaries/",
+    "showcase/tauri/src-tauri/target/"
   ]
 }
