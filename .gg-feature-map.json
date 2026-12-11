@@ -1,32 +1,359 @@
 {
   "features": [
-    { "id": "sidekick-body", "name": "Desktop Sidekick", "area": "On-screen Sidekick", "say": "A little LED blob lives on your screen, wanders, follows your cursor and reacts with moods.", "files": ["showcase/roamies/core.js", "showcase/roamies/10-dither.js", "showcase/roamies/12-sidekick.js", "showcase/tauri/src-tauri/voice/buddy.swift"], "links": ["looks", "speech-bubbles"] },
-    { "id": "looks", "name": "Character Looks", "area": "On-screen Sidekick", "say": "Lets you swap the blob for a JARVIS globe or a talking hologram character.", "files": ["showcase/roamies/jarvis.js", "showcase/roamies/people.js"], "links": ["sidekick-body", "settings-panel"] },
-    { "id": "speech-bubbles", "name": "Speech Bubbles", "area": "On-screen Sidekick", "say": "Shows replies, questions, thinking and task tags in glass cards beside the Sidekick.", "files": ["showcase/roamies/agent.js", "showcase/roamies/agent-tools.js", "showcase/roamies/agent-cards.js", "showcase/roamies/glass.js", "showcase/roamies/markdown.js", "showcase/roamies/sfx.js", "showcase/tauri/sidecar/reply.mjs"], "links": ["sidekick-body", "chat-brain"] },
-    { "id": "research-card", "name": "Research Card", "area": "On-screen Sidekick", "say": "Streams web answers into a card with key points and the sites it used.", "files": ["showcase/roamies/agent-panel.js"], "links": ["speech-bubbles", "web-files"] },
-    { "id": "screen-drawing", "name": "Screen Drawing", "area": "On-screen Sidekick", "say": "The Sidekick draws marks, cards, diagrams and 3D models on your screen to explain things.", "files": ["showcase/roamies/ink.js", "showcase/roamies/ink3d.js", "showcase/tauri/sidecar/draw.mjs"], "links": ["see-screen", "voice-replies"] },
-    { "id": "overlay-windows", "name": "See-through Overlay", "area": "On-screen Sidekick", "say": "Puts a click-through, always-on-top layer on every monitor and keeps your own screenshots clean.", "files": ["showcase/desktop.html", "showcase/tauri/src-tauri/src/snapshot.rs"], "links": ["sidekick-body"] },
-
-    { "id": "push-to-talk", "name": "Push to Talk", "area": "Talk & Listen", "say": "Hold the talk keys to speak and your words are transcribed on your own computer.", "files": ["showcase/tauri/src-tauri/src/voice.rs", "showcase/tauri/src-tauri/voice/main.swift", "showcase/tauri/src-tauri/voice/wave.swift", "showcase/tauri/src-tauri/voice-win/src/main.rs", "showcase/tauri/src-tauri/voice-win/src/audio.rs", "showcase/tauri/src-tauri/voice-win/src/keys.rs"], "links": ["chat-brain", "point-and-ask"] },
-    { "id": "voice-model", "name": "Voice Model Download", "area": "Talk & Listen", "say": "Downloads and checks the on-device speech model Windows needs for voice.", "files": ["showcase/tauri/sidecar/voicemodel.mjs"], "links": ["push-to-talk"] },
-    { "id": "point-and-ask", "name": "Point and Ask", "area": "Talk & Listen", "say": "Circle or underline something with the pen while talking so the Sidekick knows what you mean.", "files": ["showcase/tauri/src-tauri/voice/ink.swift", "showcase/tauri/src-tauri/voice-win/src/ink.rs", "showcase/roamies/pen.js", "showcase/tauri/sidecar/marks.mjs"], "links": ["push-to-talk", "see-screen"] },
-    { "id": "voice-replies", "name": "Spoken Replies", "area": "Talk & Listen", "say": "Reads replies aloud in the look's voice through Fish Audio, falling back to cheaper models.", "files": ["showcase/tauri/sidecar/speaker.mjs", "showcase/tauri/sidecar/fish.mjs", "showcase/tauri/sidecar/msgpack.mjs", "showcase/tauri/sidecar/speech.mjs", "showcase/tauri/sidecar/beats/", "showcase/roamies/voice-out.js"], "links": ["chat-brain", "looks", "api-keys"] },
-
-    { "id": "chat-brain", "name": "Ask the Sidekick", "area": "Agent & Tools", "say": "Answers what you ask using your chosen AI model and drives the Sidekick's animations.", "files": ["showcase/tauri/sidecar/agentstream.mjs", "showcase/tauri/sidecar/platform.mjs", "showcase/tauri/src-tauri/src/sidecar.rs"], "links": ["sign-in", "safety", "memory"] },
-    { "id": "claude-sign-in", "name": "Claude Code Replies", "area": "Agent & Tools", "say": "Runs replies through your Claude sign-in with Roamies' tools served to it.", "files": ["showcase/tauri/sidecar/claudecode.mjs"], "links": ["chat-brain", "sign-in"] },
-    { "id": "see-screen", "name": "Screen Capture", "area": "Agent & Tools", "say": "Takes screenshots of your screen or a window so the Sidekick can see what you see.", "files": ["showcase/tauri/src-tauri/shared/shot.swift", "showcase/tauri/sidecar/pointing.mjs"], "links": ["app-control", "screen-drawing"] },
-    { "id": "app-control", "name": "Work Other Apps", "area": "Agent & Tools", "say": "Reads another app's controls and types, presses keys or clicks in it for you.", "files": ["showcase/tauri/src-tauri/hands/main.swift", "showcase/tauri/src-tauri/hands-win/"], "links": ["see-screen", "safety"] },
-    { "id": "web-files", "name": "Files, Commands and Web", "area": "Agent & Tools", "say": "Reads and writes files, runs commands and fetches web pages when you ask.", "files": ["showcase/tauri/sidecar/tools.mjs"], "links": ["safety", "research-card"] },
-    { "id": "safety", "name": "Safety Rules", "area": "Agent & Tools", "say": "Decides what the Sidekick may do alone, what needs your yes, and what it never does.", "files": ["showcase/tauri/sidecar/safety.mjs"], "links": ["web-files", "app-control"] },
-    { "id": "memory", "name": "Memory and Reminders", "area": "Agent & Tools", "say": "Keeps your conversations, learns lasting facts about you and tracks things you committed to.", "files": ["showcase/tauri/sidecar/store.mjs", "showcase/tauri/sidecar/brain.mjs"], "links": ["chat-brain", "settings-panel"] },
-
-    { "id": "onboarding", "name": "Setup Guide", "area": "Setup & Settings", "say": "Walks you through permissions, connecting an AI, voice and shortcuts on first run.", "files": ["showcase/onboarding/"], "links": ["sign-in", "intro-chat", "push-to-talk"] },
-    { "id": "intro-chat", "name": "Get-to-know-you Chat", "area": "Setup & Settings", "say": "A short chat after setup where the Sidekick asks about you and remembers it.", "files": ["showcase/tauri/sidecar/intro.mjs"], "links": ["onboarding", "memory"] },
-    { "id": "sign-in", "name": "Connect AI", "area": "Setup & Settings", "say": "Offers sign-in and API key cards for each AI provider you can connect.", "files": ["showcase/tauri/sidecar/providers.mjs"], "links": ["api-keys", "claude-sign-in"] },
-    { "id": "api-keys", "name": "Key Storage", "area": "Setup & Settings", "say": "Keeps your API keys in the system keychain or the safest store your OS offers.", "files": ["showcase/tauri/sidecar/secrets.mjs"], "links": ["sign-in", "voice-replies"] },
-    { "id": "settings-panel", "name": "Settings Panel", "area": "Setup & Settings", "say": "Opens from the menu bar with Home, Memory, Model, Appearance, Voice, Behavior and About pages.", "files": ["showcase/panel/", "showcase/tauri/sidecar/activity.mjs"], "links": ["looks", "memory", "sign-in"] },
-    { "id": "updates", "name": "App Updates", "area": "Setup & Settings", "say": "Checks for new signed releases and installs them from inside the app.", "files": ["showcase/tauri/src-tauri/tauri.conf.json", ".github/workflows/update-feed.yml", ".github/workflows/release.yml"], "links": ["settings-panel"] }
+    {
+      "id": "sidekick-body",
+      "name": "Desktop Sidekick",
+      "area": "On-screen Sidekick",
+      "say": "A little LED blob lives on your screen, wanders, follows your cursor and reacts with moods.",
+      "files": [
+        "showcase/roamies/core.js",
+        "showcase/roamies/10-dither.js",
+        "showcase/roamies/12-sidekick.js",
+        "showcase/tauri/src-tauri/voice/buddy.swift",
+        "showcase/roamies/agent-motion.js"
+      ],
+      "links": [
+        "looks",
+        "speech-bubbles"
+      ]
+    },
+    {
+      "id": "looks",
+      "name": "Character Looks",
+      "area": "On-screen Sidekick",
+      "say": "Lets you swap the blob for a JARVIS globe or a talking hologram character.",
+      "files": [
+        "showcase/roamies/jarvis.js",
+        "showcase/roamies/people.js"
+      ],
+      "links": [
+        "sidekick-body",
+        "settings-panel"
+      ]
+    },
+    {
+      "id": "speech-bubbles",
+      "name": "Speech Bubbles",
+      "area": "On-screen Sidekick",
+      "say": "Shows replies, questions, thinking and task tags in glass cards beside the Sidekick.",
+      "files": [
+        "showcase/roamies/agent.js",
+        "showcase/roamies/agent-bubbles.js",
+        "showcase/roamies/agent-type.js",
+        "showcase/roamies/agent-tools.js",
+        "showcase/roamies/agent-cards.js",
+        "showcase/roamies/glass.js",
+        "showcase/roamies/markdown.js",
+        "showcase/roamies/sfx.js",
+        "showcase/tauri/sidecar/reply.mjs"
+      ],
+      "links": [
+        "sidekick-body",
+        "chat-brain"
+      ]
+    },
+    {
+      "id": "research-card",
+      "name": "Research Card",
+      "area": "On-screen Sidekick",
+      "say": "Streams web answers into a card with key points and the sites it used.",
+      "files": [
+        "showcase/roamies/agent-panel.js"
+      ],
+      "links": [
+        "speech-bubbles",
+        "web-files"
+      ]
+    },
+    {
+      "id": "screen-drawing",
+      "name": "Screen Drawing",
+      "area": "On-screen Sidekick",
+      "say": "The Sidekick draws marks, cards, diagrams and 3D models on your screen to explain things.",
+      "files": [
+        "showcase/roamies/ink.js",
+        "showcase/roamies/ink3d.js",
+        "showcase/tauri/sidecar/draw.mjs"
+      ],
+      "links": [
+        "see-screen",
+        "voice-replies"
+      ]
+    },
+    {
+      "id": "overlay-windows",
+      "name": "See-through Overlay",
+      "area": "On-screen Sidekick",
+      "say": "Puts a click-through, always-on-top layer on every monitor and keeps your own screenshots clean.",
+      "files": [
+        "showcase/desktop.html",
+        "showcase/tauri/src-tauri/src/snapshot.rs",
+        "showcase/tauri/src-tauri/src/overlays.rs"
+      ],
+      "links": [
+        "sidekick-body"
+      ]
+    },
+    {
+      "id": "push-to-talk",
+      "name": "Push to Talk",
+      "area": "Talk & Listen",
+      "say": "Hold the talk keys to speak and your words are transcribed on your own computer.",
+      "files": [
+        "showcase/tauri/src-tauri/src/voice.rs",
+        "showcase/tauri/src-tauri/voice/main.swift",
+        "showcase/tauri/src-tauri/voice/wave.swift",
+        "showcase/tauri/src-tauri/voice-win/src/main.rs",
+        "showcase/tauri/src-tauri/voice-win/src/audio.rs",
+        "showcase/tauri/src-tauri/voice-win/src/keys.rs"
+      ],
+      "links": [
+        "chat-brain",
+        "point-and-ask"
+      ]
+    },
+    {
+      "id": "voice-model",
+      "name": "Voice Model Download",
+      "area": "Talk & Listen",
+      "say": "Downloads and checks the on-device speech model Windows needs for voice.",
+      "files": [
+        "showcase/tauri/sidecar/voicemodel.mjs"
+      ],
+      "links": [
+        "push-to-talk"
+      ]
+    },
+    {
+      "id": "point-and-ask",
+      "name": "Point and Ask",
+      "area": "Talk & Listen",
+      "say": "Circle or underline something with the pen while talking so the Sidekick knows what you mean.",
+      "files": [
+        "showcase/tauri/src-tauri/voice/ink.swift",
+        "showcase/tauri/src-tauri/voice-win/src/ink.rs",
+        "showcase/roamies/pen.js",
+        "showcase/tauri/sidecar/marks.mjs"
+      ],
+      "links": [
+        "push-to-talk",
+        "see-screen"
+      ]
+    },
+    {
+      "id": "voice-replies",
+      "name": "Spoken Replies",
+      "area": "Talk & Listen",
+      "say": "Reads replies aloud in the look's voice through Fish Audio, falling back to cheaper models.",
+      "files": [
+        "showcase/tauri/sidecar/speaker.mjs",
+        "showcase/tauri/sidecar/fish.mjs",
+        "showcase/tauri/sidecar/msgpack.mjs",
+        "showcase/tauri/sidecar/speech.mjs",
+        "showcase/tauri/sidecar/beats/",
+        "showcase/roamies/voice-out.js"
+      ],
+      "links": [
+        "chat-brain",
+        "looks",
+        "api-keys"
+      ]
+    },
+    {
+      "id": "chat-brain",
+      "name": "Ask the Sidekick",
+      "area": "Agent & Tools",
+      "say": "Answers what you ask using your chosen AI model and drives the Sidekick's animations.",
+      "files": [
+        "showcase/tauri/sidecar/agentstream.mjs",
+        "showcase/tauri/sidecar/platform.mjs",
+        "showcase/tauri/src-tauri/src/sidecar.rs"
+      ],
+      "links": [
+        "sign-in",
+        "safety",
+        "memory"
+      ]
+    },
+    {
+      "id": "claude-sign-in",
+      "name": "Claude Code Replies",
+      "area": "Agent & Tools",
+      "say": "Runs replies through your Claude sign-in with Roamies' tools served to it.",
+      "files": [
+        "showcase/tauri/sidecar/claudecode.mjs"
+      ],
+      "links": [
+        "chat-brain",
+        "sign-in"
+      ]
+    },
+    {
+      "id": "see-screen",
+      "name": "Screen Capture",
+      "area": "Agent & Tools",
+      "say": "Takes screenshots of your screen or a window so the Sidekick can see what you see.",
+      "files": [
+        "showcase/tauri/src-tauri/shared/shot.swift",
+        "showcase/tauri/sidecar/pointing.mjs"
+      ],
+      "links": [
+        "app-control",
+        "screen-drawing"
+      ]
+    },
+    {
+      "id": "app-control",
+      "name": "Work Other Apps",
+      "area": "Agent & Tools",
+      "say": "Reads another app's controls and types, presses keys or clicks in it for you.",
+      "files": [
+        "showcase/tauri/src-tauri/hands/main.swift",
+        "showcase/tauri/src-tauri/hands-win/"
+      ],
+      "links": [
+        "see-screen",
+        "safety"
+      ]
+    },
+    {
+      "id": "web-files",
+      "name": "Files, Commands and Web",
+      "area": "Agent & Tools",
+      "say": "Reads and writes files, runs commands and fetches web pages when you ask.",
+      "files": [
+        "showcase/tauri/sidecar/tools.mjs"
+      ],
+      "links": [
+        "safety",
+        "research-card"
+      ]
+    },
+    {
+      "id": "safety",
+      "name": "Safety Rules",
+      "area": "Agent & Tools",
+      "say": "Decides what the Sidekick may do alone, what needs your yes, and what it never does.",
+      "files": [
+        "showcase/tauri/sidecar/safety.mjs"
+      ],
+      "links": [
+        "web-files",
+        "app-control"
+      ]
+    },
+    {
+      "id": "memory",
+      "name": "Memory and Reminders",
+      "area": "Agent & Tools",
+      "say": "Keeps your conversations, learns lasting facts about you and tracks things you committed to.",
+      "files": [
+        "showcase/tauri/sidecar/store.mjs",
+        "showcase/tauri/sidecar/brain.mjs"
+      ],
+      "links": [
+        "chat-brain",
+        "settings-panel"
+      ]
+    },
+    {
+      "id": "onboarding",
+      "name": "Setup Guide",
+      "area": "Setup & Settings",
+      "say": "Walks you through permissions, connecting an AI, voice and shortcuts on first run.",
+      "files": [
+        "showcase/onboarding/",
+        "showcase/tauri/src-tauri/src/onboarding.rs",
+        "showcase/tauri/src-tauri/src/perms.rs"
+      ],
+      "links": [
+        "sign-in",
+        "intro-chat",
+        "push-to-talk"
+      ]
+    },
+    {
+      "id": "intro-chat",
+      "name": "Get-to-know-you Chat",
+      "area": "Setup & Settings",
+      "say": "A short chat after setup where the Sidekick asks about you and remembers it.",
+      "files": [
+        "showcase/tauri/sidecar/intro.mjs"
+      ],
+      "links": [
+        "onboarding",
+        "memory"
+      ]
+    },
+    {
+      "id": "sign-in",
+      "name": "Connect AI",
+      "area": "Setup & Settings",
+      "say": "Offers sign-in and API key cards for each AI provider you can connect.",
+      "files": [
+        "showcase/tauri/sidecar/providers.mjs"
+      ],
+      "links": [
+        "api-keys",
+        "claude-sign-in"
+      ]
+    },
+    {
+      "id": "api-keys",
+      "name": "Key Storage",
+      "area": "Setup & Settings",
+      "say": "Keeps your API keys in the system keychain or the safest store your OS offers.",
+      "files": [
+        "showcase/tauri/sidecar/secrets.mjs"
+      ],
+      "links": [
+        "sign-in",
+        "voice-replies"
+      ]
+    },
+    {
+      "id": "settings-panel",
+      "name": "Settings Panel",
+      "area": "Setup & Settings",
+      "say": "Opens from the menu bar with Home, Memory, Model, Appearance, Voice, Behavior and About pages.",
+      "files": [
+        "showcase/panel/",
+        "showcase/tauri/sidecar/activity.mjs",
+        "showcase/tauri/src-tauri/src/panel.rs",
+        "showcase/tauri/src-tauri/src/tray.rs"
+      ],
+      "links": [
+        "looks",
+        "memory",
+        "sign-in"
+      ]
+    },
+    {
+      "id": "updates",
+      "name": "App Updates",
+      "area": "Setup & Settings",
+      "say": "Checks for new signed releases and installs them from inside the app.",
+      "files": [
+        "showcase/tauri/src-tauri/tauri.conf.json",
+        ".github/workflows/update-feed.yml",
+        ".github/workflows/release.yml",
+        "showcase/tauri/src-tauri/src/system.rs"
+      ],
+      "links": [
+        "settings-panel"
+      ]
+    }
   ],
-  "hubs": ["showcase/tauri/src-tauri/src/main.rs", "showcase/tauri/sidecar/sidekick.mjs", "showcase/roamies/host.js"],
-  "ignore": ["showcase/tauri/src-tauri/target/", "showcase/tauri/dist/", "showcase/tauri/sidecar/node_modules/", "showcase/tauri/sidecar/test/", "docs/art/"]
+  "hubs": [
+    "showcase/tauri/src-tauri/src/main.rs",
+    "showcase/tauri/sidecar/sidekick.mjs",
+    "showcase/roamies/host.js"
+  ],
+  "ignore": [
+    "showcase/tauri/src-tauri/target/",
+    "showcase/tauri/dist/",
+    "showcase/tauri/sidecar/node_modules/",
+    "showcase/tauri/sidecar/test/",
+    "docs/art/"
+  ]
 }
