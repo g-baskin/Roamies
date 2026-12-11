@@ -260,8 +260,30 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, sho
     signal?.addEventListener('abort', stop, { once: true });
     ink.waits.set(key, done);
   });
-  const clearScreenInk = (stop = false) => { parts.clearScreen(); for (const id of buttons.keys()) if (!parts.has(id)) buttons.delete(id); ui({ kind: 'agent', e: { type: 'ink_clear', screen: true, stop } }); };
-  const clearAllInk = () => { parts.clear(); buttons.clear(); loose.clear(); ui({ kind: 'agent', e: { type: 'ink_clear' } }); };
+  // Lets go of the window a drawing was on: its place, page, the watcher, pending page checks and the click watch.
+  // Called whenever nothing window-bound is left, so no path can leave one running.
+  function release() {
+    ink.front = ''; ink.win = null; ink.page = '';
+    for (const t of ink.checks) clearTimeout(t);
+    ink.checks = [];
+    if (ink.watch) { clearInterval(ink.watch); ink.watch = null; }
+    watchClicks(false);
+  }
+  // The one way a whole drawing ends (a new drawing, Stop, Esc, the app clearing it, the screen changing under it).
+  // Each used to clear its own subset and the forgotten pieces kept coming back as bugs.
+  // tell: the overlay event ({ type: 'ink_clear' } unless the overlay already cleared it); stale: why the screen changed.
+  function dropInk({ tell = { type: 'ink_clear' }, stale = null } = {}) {
+    for (const done of [...ink.waits.values()]) done('stopped');
+    parts.clear(); buttons.clear(); loose.clear();
+    release();
+    if (tell) ui({ kind: 'agent', e: tell });
+    if (stale) onInkGone(stale);
+  }
+  const clearScreenInk = (stop = false) => {
+    parts.clearScreen(); for (const id of buttons.keys()) if (!parts.has(id)) buttons.delete(id);
+    if (!windowBound()) release();
+    ui({ kind: 'agent', e: { type: 'ink_clear', screen: true, stop } });
+  };
   // The window a drawing belongs to: the front window's id and place. Its title isn't part of it (a page updating
   // its title, a document being edited, isn't the screen changing).
   // Its rect and app too, so a click can be told to be in it.
@@ -280,13 +302,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, sho
     try { return pageOf(JSON.parse(r.stdout.trim().split('\n').pop() || '{}')); } catch { return ''; }
   };
   // The screen under the drawing changed: all of it fades (cards too), and the model is told nothing is there.
-  function screenChanged(why) {
-    parts.clear(); buttons.clear(); loose.clear(); ink.front = ''; ink.win = null; ink.page = ''; watchClicks(false);
-    for (const t of ink.checks) clearTimeout(t);
-    ink.checks = [];
-    ui({ kind: 'agent', e: { type: 'ink_stale' } });
-    onInkGone(why);
-  }
+  function screenChanged(why) { dropInk({ tell: { type: 'ink_stale' }, stale: why }); }
   // Has the page or document in its window changed since it was drawn?
   async function pageCheck() {
     if (!windowBound() || !ink.page || ink.active) return;
@@ -298,7 +314,7 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, sho
     if (!HANDS || ink.watch) return;
     ink.watch = setInterval(async () => {
       if (ink.active) return;
-      if (!windowBound()) { clearInterval(ink.watch); ink.watch = null; watchClicks(false); return; }
+      if (!windowBound()) return release();
       const [k, page] = await Promise.all([frontKey(), frontPage()]);
       if (!windowBound()) return;
       // Not read when it was drawn (the helper was slow): what's there now is what it's about.
@@ -450,16 +466,16 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, sho
     const id = ctx.toolCallId, beats = args.beats ?? [], edits = args.edit ?? [], notes = [], said = [];
     for (const e of edits) if (e.do !== 'clear' && !parts.has(e.part)) throw new Error(`There's no ${e.part} on screen now${parts.ids.length ? ` (there is: ${parts.describe()})` : ' (nothing is drawn)'}. Draw it again instead.`);
     // A new drawing in a later request replaces the old one (cards too), unless it's editing what's there.
-    if (ink.turn !== turn && !edits.length && parts.ids.length) clearAllInk();
+    if (ink.turn !== turn && !edits.length && parts.ids.length) dropInk();
     ink.turn = turn;
-    for (const e of edits) if (e.do === 'erase') parts.remove(e.part); else if (e.do === 'clear') parts.clear();
+    for (const e of edits) if (e.do === 'erase') parts.remove(e.part); else if (e.do === 'clear') { parts.clear(); buttons.clear(); loose.clear(); }
     // One segment per beat: each is sent as soon as its places are found, so the first marks draw while the rest
     // are still being looked up (each lookup is a helper round trip). after: it comes after a click or hover.
     const segs = beats.map((b, i) => ({ from: i, to: i + 1, after: i > 0 && !!beats[i - 1].wait }));
     if (!segs.length) segs.push({ from: 0, to: 0 });
     const drawn = [];
     // Cut off (they spoke over it): the overlay stops too, or it keeps the caption up waiting for a click.
-    const stopped = () => { if (ctx?.signal?.aborted) clearAllInk(); return 'Stopped.'; };
+    const stopped = () => { if (ctx?.signal?.aborted) dropInk(); return 'Stopped.'; };
     // Where there's room for cards: the screen minus the front window; and what's on it, so names avoid covering words.
     const hasCards = beats.some((b) => b.marks.some((m) => CARDS.includes(m.kind)));
     const win = hasCards && HANDS ? (await hands('locate', 'front').catch(() => null))?.window?.bounds ?? null : null;
@@ -520,20 +536,21 @@ export function createTools({ allowActions, ui, ask, openUrl, onCommitments, sho
   const inkEvents = {
     started: (id, seg) => ink.waits.get(`${id}:start:${seg}`)?.('started'),
     waitDone: (id, beat, result) => ink.waits.get(`${id}:wait:${beat}`)?.(['clicked', 'hovered', 'skipped'].includes(result) ? result : 'skipped'),
-    closed: (part) => { parts.remove(String(part)); buttons.delete(String(part)); loose.delete(String(part)); },
+    closed: (part) => { parts.remove(String(part)); buttons.delete(String(part)); loose.delete(String(part)); if (!windowBound()) release(); },
     button: (part) => buttons.get(String(part)) ?? null,
     // A request ended: if it drew nothing, the marks from before it are done with.
     endRequest: () => { if (ink.turn !== turn && parts.screenCount) clearScreenInk(); },
     // Stop. Cancelling a request that drew: all of its drawing goes, diagrams and cards too, and the overlay stops
     // playing it. Otherwise (only the voice was still going) the screen marks go and the cards stay.
     stop: (cancelled = false) => {
+      if (cancelled && ink.turn === turn && parts.ids.length) return dropInk();
       for (const done of [...ink.waits.values()]) done('stopped');
-      if (cancelled && ink.turn === turn && parts.ids.length) clearAllInk(); else clearScreenInk(true);
+      clearScreenInk(true);
     },
     // The user sent the whole drawing away (Esc): nothing is on screen any more.
-    cleared: () => { for (const done of [...ink.waits.values()]) done('stopped'); parts.clear(); buttons.clear(); loose.clear(); },
+    cleared: () => dropInk({ tell: null }),
     // The app takes its own drawing away (the setup showcase, when its step is left): everything goes.
-    clear: () => { for (const done of [...ink.waits.values()]) done('stopped'); clearAllInk(); },
+    clear: () => dropInk(),
     describe: () => parts.describe(),
     // The user clicked ({ x, y, role, app, acts } from the voice helper). In the drawing's window, or one of its app's
     // menu items: on something that does something, the drawing goes now; anywhere else in it, it goes if the page then
